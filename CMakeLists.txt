@@ -16,26 +16,34 @@ endif()
 theta_enable_strict_warnings()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-  add_compile_options($<$<CONFIG:Release,RelWithDebInfo>:-O3>
-                      -march=armv8.2-a+lse+rcpc)
+  add_compile_options(
+    $<$<CONFIG:Release,RelWithDebInfo>:-O3> -march=armv8.2-a+lse+rcpc
+    -ffunction-sections -fdata-sections)
   if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
-    add_compile_options(-fomit-frame-pointer)
+    add_compile_options(-fomit-frame-pointer -fno-stack-protector)
   endif()
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-  add_compile_options($<$<CONFIG:Release,RelWithDebInfo>:-O3> -mbmi -mbmi2
-                      -mlzcnt -mbranches-within-32B-boundaries)
+  add_compile_options(
+    $<$<CONFIG:Release,RelWithDebInfo>:-O3>
+    -mbmi
+    -mbmi2
+    -mlzcnt
+    -mbranches-within-32B-boundaries
+    -ffunction-sections
+    -fdata-sections)
   if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
-    add_compile_options(-fomit-frame-pointer)
+    add_compile_options(-fomit-frame-pointer -fno-stack-protector)
   endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang"
-     AND THETA_ENABLE_LTO
+     AND (THETA_ENABLE_LTO OR CMAKE_CXX_FLAGS MATCHES "-flto")
      AND CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
     add_link_options(-Wl,-mllvm,--x86-branches-within-32B-boundaries)
   endif()
 else()
-  add_compile_options($<$<CONFIG:Release,RelWithDebInfo>:-O3>)
+  add_compile_options($<$<CONFIG:Release,RelWithDebInfo>:-O3>
+                      -ffunction-sections -fdata-sections)
   if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
-    add_compile_options(-fomit-frame-pointer)
+    add_compile_options(-fomit-frame-pointer -fno-stack-protector)
   endif()
 endif()
 

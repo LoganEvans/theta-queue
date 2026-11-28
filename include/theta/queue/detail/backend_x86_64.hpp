@@ -8,7 +8,6 @@
 
 #if THETA_ARCH_X86_64
 
-#include <immintrin.h>
 #if THETA_HAS_LINUX_RSEQ
 #include <sys/rseq.h>
 #endif
@@ -38,6 +37,7 @@ struct ArchBackend {
   static THETA_FORCE_INLINE void polite_relax() noexcept { cpu_relax(); }
 
   static THETA_FORCE_INLINE void stlf_micro_pause() noexcept {
+#if !defined(_WIN32)
     if constexpr (::theta::arch::kHasRedZoneStlfPause) {
       std::uint64_t dep = 0;
       // WHY ASM: (b) Missing ISA/C++ construct — deliberate misaligned partial
@@ -53,6 +53,9 @@ struct ArchBackend {
     } else {
       cpu_relax();
     }
+#else
+    cpu_relax();
+#endif
   }
 
   static THETA_FORCE_INLINE void prefetch_for_write(const void* addr) noexcept {
@@ -75,566 +78,432 @@ struct ArchBackend {
   }
 
 #if THETA_HAS_LINUX_RSEQ && !THETA_QUEUE_SANITIZED
+  [[nodiscard]] static THETA_FORCE_INLINE int try_push_word_once(
+      RseqLaneCore& core, std::uint32_t sm1, std::uint64_t val) noexcept {
+    const std::ptrdiff_t rseq_off = __rseq_offset;
+    const std::uint16_t* const cam_slot = &core.prod_cam[sm1 + 1U];
+    LaneMeta* const lp = &core.meta[sm1];
+    std::uint64_t tmp = 0;
+    std::uint64_t chk = 0;
+    std::uint64_t cur_t = 0;
+    std::uint64_t next_t = 0;
+    // WHY ASM: (a) OS/ABI control-flow contract — Linux `rseq` requires an
+    // exact `[2f, 3f)` instruction window registered in `__rseq_cs` with
+    // `RSEQ_SIG` (`0x53053053`) immediately preceding abort pad `4f`.
+    asm volatile goto(
+        ".pushsection __rseq_cs, \"aw?\"\n\t"
+        ".balign 32\n\t"
+        "1:\n\t"
+        ".long 0, 0\n\t"
+        ".quad 2f, (3f - 2f), 4f\n\t"
+        ".popsection\n\t"
+        "6:\n\t"
+        "leaq 1b(%%rip), %[tmp]\n\t"
+        "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
+        "2:\n\t"
+        "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
+        "movzwl (%[cam_slot]), %k[chk]\n\t"
+        "incl %k[tmp]\n\t"
+        "cmpl %k[chk], %k[tmp]\n\t"
+        "jne %l[miss_push]\n\t"
+        "movq (%[lp]), %[cur_t]\n\t"
+        "movq %[cur_t], %[next_t]\n\t"
+        "subq 8(%[lp]), %[next_t]\n\t"
+        "cmpq 24(%[lp]), %[next_t]\n\t"
+        "jae %l[refresh_push]\n\t"
+        "leaq 1(%[cur_t]), %[next_t]\n\t"
+        "andq 32(%[lp]), %[cur_t]\n\t"
+        "movq 16(%[lp]), %[tmp]\n\t"
+        "movq %[val], (%[tmp], %[cur_t], 8)\n\t"
+        "movq %[next_t], (%[lp])\n\t"
+        "3:\n\t"
+        ".pushsection .text.unlikely, \"ax?\"\n\t"
+        ".long 0x53053053\n\t"
+        "4:\n\t"
+        "jmp 6b\n\t"
+        ".popsection\n\t"
+        : [tmp] "=&r"(tmp), [chk] "=&r"(chk), [cur_t] "=&r"(cur_t),
+          [next_t] "=&r"(next_t)
+        : [rseq_off] "r"(rseq_off), [cam_slot] "r"(cam_slot), [lp] "r"(lp),
+          [val] "r"(val)
+        : "memory", "cc"
+        : miss_push, refresh_push);
+    return 1;
+  refresh_push:
+    return 0;
+  miss_push:
+    return -1;
+  }
+
+  static THETA_ALIGNED_NOINLINE RseqPushResult
+  try_push_word_rseq_slow(RseqLaneCore& core, AsymmetricParkLot& cons_park,
+                          std::uint64_t val, int initial_rc) noexcept {
+    if (initial_rc == 0) {
+      const std::uint32_t sm1 = get_rseq_prod_slot_m1();
+      const int st = core.refresh_push_state_slow(sm1);
+      if (st == 0) {
+        return RseqPushResult::Full;
+      }
+      if (st > 0) {
+        const int rc = try_push_word_once(core, sm1, val);
+        if (rc > 0) {
+          cons_park.notify_if_waiters();
+          return RseqPushResult::Pushed;
+        }
+        if (rc == 0) {
+          return RseqPushResult::Full;
+        }
+      }
+    }
+    for (int tries = 0; tries < 4; ++tries) {
+      const int resolved = core.resolve_or_assign_prod_slot_slow();
+      if (resolved < 0) {
+        return RseqPushResult::Overflow;
+      }
+      const auto sm1 = static_cast<std::uint32_t>(resolved);
+      int rc = try_push_word_once(core, sm1, val);
+      if (rc > 0) {
+        cons_park.notify_if_waiters();
+        return RseqPushResult::Pushed;
+      }
+      if (rc == 0) {
+        const int st = core.refresh_push_state_slow(sm1);
+        if (st == 0) {
+          return RseqPushResult::Full;
+        }
+        if (st > 0) {
+          rc = try_push_word_once(core, sm1, val);
+          if (rc > 0) {
+            cons_park.notify_if_waiters();
+            return RseqPushResult::Pushed;
+          }
+          if (rc == 0) {
+            return RseqPushResult::Full;
+          }
+        }
+      }
+    }
+    return RseqPushResult::Overflow;
+  }
+
   static THETA_FORCE_INLINE RseqPushResult
   try_push_word_rseq(RseqLaneCore& core, AsymmetricParkLot& cons_park,
                      std::uint64_t val) noexcept {
-    const std::ptrdiff_t rseq_off = __rseq_offset;
-
-  retry_push:
-    // Tier 1 (1-CPU Biased): `movzwl` bijection + offset-0 `meta[0]`
-    // (`0` SSE2, `0` shift, `0` LOCK instructions).
-    {
-      std::uint64_t tmp = 0;
-      std::uint64_t slot = 0;
-      std::uint64_t cur_t = 0;
-      std::uint64_t next_t = 0;
-      // WHY ASM: (a) OS/ABI control-flow contract — Linux `rseq` requires an
-      // exact `[2f, 3f)` instruction window registered in `__rseq_cs` with
-      // `RSEQ_SIG` (`0x53053053`) immediately preceding abort pad `4f`.
-      asm volatile goto(
-          ".pushsection __rseq_cs, \"aw?\"\n\t"
-          ".balign 32\n\t"
-          "1:\n\t"
-          ".long 0, 0\n\t"
-          ".quad 2f, (3f - 2f), 4f\n\t"
-          ".popsection\n\t"
-          "6:\n\t"
-          "leaq 1b(%%rip), %[tmp]\n\t"
-          "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
-          "2:\n\t"
-          "cmpb $0, (%[biased])\n\t"
-          "je %l[tier2_7slot]\n\t"
-          "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
-          "movzwl 2(%[cam]), %k[slot]\n\t"
-          "incl %k[tmp]\n\t"
-          "cmpl %k[slot], %k[tmp]\n\t"
-          "jne %l[slow_push]\n\t"
-          "movq (%[meta]), %[cur_t]\n\t"
-          "movq %[cur_t], %[next_t]\n\t"
-          "subq 8(%[meta]), %[next_t]\n\t"
-          "cmpq 24(%[meta]), %[next_t]\n\t"
-          "jae %l[refresh_push]\n\t"
-          "leaq 1(%[cur_t]), %[next_t]\n\t"
-          "andq 32(%[meta]), %[cur_t]\n\t"
-          "movq 16(%[meta]), %[tmp]\n\t"
-          "movq %[val], (%[tmp], %[cur_t], 8)\n\t"
-          "movq %[next_t], (%[meta])\n\t"
-          "3:\n\t"
-          ".pushsection .text.unlikely, \"ax?\"\n\t"
-          ".long 0x53053053\n\t"
-          "4:\n\t"
-          "jmp 6b\n\t"
-          ".popsection\n\t"
-          : [tmp] "=&r"(tmp), [slot] "=&r"(slot), [cur_t] "=&r"(cur_t),
-            [next_t] "=&r"(next_t)
-          : [rseq_off] "r"(rseq_off), [biased] "r"(&core.prod_biased),
-            [cam] "r"(core.prod_cam.data()), [meta] "r"(core.meta.data()),
-            [val] "r"(val)
-          : "memory", "cc"
-          : tier2_7slot, refresh_push, slow_push);
+    const int rc = try_push_word_once(core, get_rseq_prod_slot_m1(), val);
+    if (rc > 0) [[likely]] {
       cons_park.notify_if_waiters();
       return RseqPushResult::Pushed;
     }
-
-  tier2_7slot:
-    {
-      __m128i v_cpu{};  // NOLINT(misc-const-correctness)
-      std::uint64_t tmp = 0;
-      std::uint64_t slot = 0;
-      std::uint64_t cur_t = 0;
-      std::uint64_t next_t = 0;
-      std::uintptr_t lp = 0;
-      // WHY ASM: (a) OS/ABI control-flow contract — Tier-2 7-slot SSE2
-      // `pcmpeqw` inverse-CAM lookup + single-commit ring enqueue inside a
-      // restartable `[2f, 3f)` Linux `rseq` critical section.
-      asm volatile goto(
-          ".pushsection __rseq_cs, \"aw?\"\n\t"
-          ".balign 32\n\t"
-          "1:\n\t"
-          ".long 0, 0\n\t"
-          ".quad 2f, (3f - 2f), 4f\n\t"
-          ".popsection\n\t"
-          "6:\n\t"
-          "leaq 1b(%%rip), %[tmp]\n\t"
-          "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
-          "2:\n\t"
-          "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
-          "cmpl $8192, %k[tmp]\n\t"
-          "jae %l[slow_push]\n\t"
-          "incl %k[tmp]\n\t"
-          "movd %k[tmp], %[v]\n\t"
-          "pshuflw $0, %[v], %[v]\n\t"
-          "punpcklqdq %[v], %[v]\n\t"
-          "pcmpeqw (%[cam]), %[v]\n\t"
-          "pmovmskb %[v], %k[slot]\n\t"
-          "bsfl %k[slot], %k[slot]\n\t"
-          "je %l[slow_push]\n\t"
-          "shrl $1, %k[slot]\n\t"
-          "leaq -1(%[slot]), %[tmp]\n\t"
-          "shlq $8, %[tmp]\n\t"
-          "leaq (%[meta], %[tmp], 1), %[lp]\n\t"
-          "movq (%[lp]), %[cur_t]\n\t"
-          "movq %[cur_t], %[next_t]\n\t"
-          "subq 8(%[lp]), %[next_t]\n\t"
-          "cmpq 24(%[lp]), %[next_t]\n\t"
-          "jae %l[refresh_push]\n\t"
-          "leaq 1(%[cur_t]), %[next_t]\n\t"
-          "andq 32(%[lp]), %[cur_t]\n\t"
-          "movq 16(%[lp]), %[tmp]\n\t"
-          "movq %[val], (%[tmp], %[cur_t], 8)\n\t"
-          "movq %[next_t], (%[lp])\n\t"
-          "3:\n\t"
-          ".pushsection .text.unlikely, \"ax?\"\n\t"
-          ".long 0x53053053\n\t"
-          "4:\n\t"
-          "jmp 6b\n\t"
-          ".popsection\n\t"
-          : [tmp] "=&r"(tmp), [slot] "=&r"(slot), [cur_t] "=&r"(cur_t),
-            [next_t] "=&r"(next_t), [lp] "=&r"(lp), [v] "=&x"(v_cpu)
-          : [rseq_off] "r"(rseq_off), [cam] "r"(core.prod_cam.data()),
-            [meta] "r"(core.meta.data()), [val] "r"(val)
-          : "memory", "cc"
-          : refresh_push, slow_push);
-      cons_park.notify_if_waiters();
-      return RseqPushResult::Pushed;
-    }
-
-  refresh_push:
-    {
-      const int status = core.refresh_push_state_slow();
-      if (status > 0) {
-        goto retry_push;
-      }
-      if (status == 0) {
-        return RseqPushResult::Full;
-      }
-    }
-  slow_push:
-    if (core.try_assign_prod_slot_slow()) {
-      goto retry_push;
-    }
-    return RseqPushResult::Overflow;
+    return try_push_word_rseq_slow(core, cons_park, val, rc);
   }
 
-  template <typename StealFn>
-  static THETA_FORCE_INLINE bool try_pop_word_mc_rseq(
-      RseqLaneCore& core, AsymmetricParkLot& prod_park, std::uint64_t& out,
-      StealFn&& steal_fn) noexcept {
+  [[nodiscard]] static THETA_FORCE_INLINE int try_pop_word_mc_once(
+      RseqLaneCore& core, std::uint32_t sm1, std::uint64_t& val_out) noexcept {
     const std::ptrdiff_t rseq_off = __rseq_offset;
-
-  retry_pop:
-    // Tier 1 Consumer (`cons_biased == 1`):
-    {
-      std::uint64_t tmp = 0;
-      std::uint64_t slot = 0;
-      std::uint64_t cur_h = 0;
-      std::uint64_t next_h = 0;
-      std::uint64_t val_out = 0;
-      // WHY ASM: (a) OS/ABI control-flow contract — Tier-1 biased consumer
-      // dequeue with inline `tail_cache` refresh inside a restartable
-      // `[2f, 3f)` Linux `rseq` critical section.
-      asm volatile goto(
-          ".pushsection __rseq_cs, \"aw?\"\n\t"
-          ".balign 32\n\t"
-          "1:\n\t"
-          ".long 0, 0\n\t"
-          ".quad 2f, (3f - 2f), 4f\n\t"
-          ".popsection\n\t"
-          "6:\n\t"
-          "leaq 1b(%%rip), %[tmp]\n\t"
-          "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
-          "2:\n\t"
-          "cmpb $0, (%[biased])\n\t"
-          "je %l[tier2_pop]\n\t"
-          "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
-          "movzwl 2(%[cam]), %k[slot]\n\t"
-          "incl %k[tmp]\n\t"
-          "cmpl %k[slot], %k[tmp]\n\t"
-          "jne %l[slow_pop]\n\t"
-          "movq 128(%[meta]), %[cur_h]\n\t"
-          "cmpq 136(%[meta]), %[cur_h]\n\t"
-          "jne 7f\n\t"
-          "movq (%[meta]), %[tmp]\n\t"
-          "cmpq %[tmp], %[cur_h]\n\t"
-          "je %l[steal_pop]\n\t"
-          "movq %[tmp], 136(%[meta])\n\t"
-          "7:\n\t"
-          "leaq 1(%[cur_h]), %[next_h]\n\t"
-          "andq 152(%[meta]), %[cur_h]\n\t"
-          "movq 144(%[meta]), %[tmp]\n\t"
-          "movq (%[tmp], %[cur_h], 8), %[val_out]\n\t"
-          "movq %[next_h], 128(%[meta])\n\t"
-          "3:\n\t"
-          ".pushsection .text.unlikely, \"ax?\"\n\t"
-          ".long 0x53053053\n\t"
-          "4:\n\t"
-          "jmp 6b\n\t"
-          ".popsection\n\t"
-          : [tmp] "=&r"(tmp), [slot] "=&r"(slot), [cur_h] "=&r"(cur_h),
-            [next_h] "=&r"(next_h), [val_out] "=&r"(val_out)
-          : [rseq_off] "r"(rseq_off), [biased] "r"(&core.cons_biased),
-            [cam] "r"(core.cons_cam.data()), [meta] "r"(core.meta.data())
-          : "memory", "cc"
-          : tier2_pop, steal_pop, slow_pop);
-      out = val_out;
-      prod_park.notify_if_waiters();
-      return true;
-    }
-
-  tier2_pop:
-    {
-      __m128i v_cpu{};  // NOLINT(misc-const-correctness)
-      std::uint64_t tmp = 0;
-      std::uint64_t slot = 0;
-      std::uint64_t cur_h = 0;
-      std::uint64_t next_h = 0;
-      std::uint64_t val_out = 0;
-      std::uintptr_t lp = 0;
-      // WHY ASM: (a) OS/ABI control-flow contract — Tier-2 7-slot SSE2
-      // consumer CAM + `cons_exclusive` guard + single-commit head advance
-      // inside a restartable `[2f, 3f)` Linux `rseq` critical section.
-      asm volatile goto(
-          ".pushsection __rseq_cs, \"aw?\"\n\t"
-          ".balign 32\n\t"
-          "1:\n\t"
-          ".long 0, 0\n\t"
-          ".quad 2f, (3f - 2f), 4f\n\t"
-          ".popsection\n\t"
-          "6:\n\t"
-          "leaq 1b(%%rip), %[tmp]\n\t"
-          "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
-          "2:\n\t"
-          "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
-          "cmpl $8192, %k[tmp]\n\t"
-          "jae %l[slow_pop]\n\t"
-          "incl %k[tmp]\n\t"
-          "movd %k[tmp], %[v]\n\t"
-          "pshuflw $0, %[v], %[v]\n\t"
-          "punpcklqdq %[v], %[v]\n\t"
-          "pcmpeqw (%[cam]), %[v]\n\t"
-          "pmovmskb %[v], %k[slot]\n\t"
-          "bsfl %k[slot], %k[slot]\n\t"
-          "je %l[slow_pop]\n\t"
-          "shrl $1, %k[slot]\n\t"
-          "leaq -1(%[slot]), %[tmp]\n\t"
-          "shlq $8, %[tmp]\n\t"
-          "leaq (%[meta], %[tmp], 1), %[lp]\n\t"
-          "cmpb $0, 160(%[lp])\n\t"
-          "je %l[steal_pop]\n\t"
-          "movq 128(%[lp]), %[cur_h]\n\t"
-          "cmpq 136(%[lp]), %[cur_h]\n\t"
-          "jne 7f\n\t"
-          "movq (%[lp]), %[tmp]\n\t"
-          "cmpq %[tmp], %[cur_h]\n\t"
-          "je %l[steal_pop]\n\t"
-          "movq %[tmp], 136(%[lp])\n\t"
-          "7:\n\t"
-          "leaq 1(%[cur_h]), %[next_h]\n\t"
-          "andq 152(%[lp]), %[cur_h]\n\t"
-          "movq 144(%[lp]), %[tmp]\n\t"
-          "movq (%[tmp], %[cur_h], 8), %[val_out]\n\t"
-          "movq %[next_h], 128(%[lp])\n\t"
-          "3:\n\t"
-          ".pushsection .text.unlikely, \"ax?\"\n\t"
-          ".long 0x53053053\n\t"
-          "4:\n\t"
-          "jmp 6b\n\t"
-          ".popsection\n\t"
-          : [tmp] "=&r"(tmp), [slot] "=&r"(slot), [cur_h] "=&r"(cur_h),
-            [next_h] "=&r"(next_h), [lp] "=&r"(lp), [val_out] "=&r"(val_out),
-            [v] "=&x"(v_cpu)
-          : [rseq_off] "r"(rseq_off), [cam] "r"(core.cons_cam.data()),
-            [meta] "r"(core.meta.data())
-          : "memory", "cc"
-          : steal_pop, slow_pop);
-      out = val_out;
-      prod_park.notify_if_waiters();
-      return true;
-    }
-
-  steal_pop:
-    {
-      const int st = steal_fn(out);
-      if (st < 0) {
-        goto retry_pop;
-      }
-      return st > 0;
-    }
-  slow_pop:
-    if (core.try_assign_cons_slot_slow()) {
-      goto retry_pop;
-    }
-    goto steal_pop;
+    const std::uint16_t* const cam_slot = &core.cons_cam[sm1 + 1U];
+    LaneMeta* const lp = &core.meta[sm1];
+    std::uint64_t tmp = 0;
+    std::uint64_t chk = 0;
+    std::uint64_t cur_h = 0;
+    std::uint64_t next_h = 0;
+    std::uint64_t v_out = 0;
+    // WHY ASM: (a) OS/ABI control-flow contract — Hint-First consumer `rseq`
+    // dequeue (`cons_exclusive` check + inline `tail_cache` refresh + single
+    // `head` commit inside `[2f, 3f)`).
+    asm volatile goto(
+        ".pushsection __rseq_cs, \"aw?\"\n\t"
+        ".balign 32\n\t"
+        "1:\n\t"
+        ".long 0, 0\n\t"
+        ".quad 2f, (3f - 2f), 4f\n\t"
+        ".popsection\n\t"
+        "6:\n\t"
+        "leaq 1b(%%rip), %[tmp]\n\t"
+        "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
+        "2:\n\t"
+        "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
+        "movzwl (%[cam_slot]), %k[chk]\n\t"
+        "incl %k[tmp]\n\t"
+        "cmpl %k[chk], %k[tmp]\n\t"
+        "jne %l[miss_pop]\n\t"
+        "cmpb $0, 160(%[lp])\n\t"
+        "je %l[shared_pop]\n\t"
+        "movq 128(%[lp]), %[cur_h]\n\t"
+        "cmpq 136(%[lp]), %[cur_h]\n\t"
+        "jne 7f\n\t"
+        "movq (%[lp]), %[tmp]\n\t"
+        "cmpq %[tmp], %[cur_h]\n\t"
+        "je %l[empty_pop]\n\t"
+        "movq %[tmp], 136(%[lp])\n\t"
+        "7:\n\t"
+        "leaq 1(%[cur_h]), %[next_h]\n\t"
+        "andq 152(%[lp]), %[cur_h]\n\t"
+        "movq 144(%[lp]), %[tmp]\n\t"
+        "movq (%[tmp], %[cur_h], 8), %[v_out]\n\t"
+        "movq %[next_h], 128(%[lp])\n\t"
+        "3:\n\t"
+        ".pushsection .text.unlikely, \"ax?\"\n\t"
+        ".long 0x53053053\n\t"
+        "4:\n\t"
+        "jmp 6b\n\t"
+        ".popsection\n\t"
+        : [tmp] "=&r"(tmp), [chk] "=&r"(chk), [cur_h] "=&r"(cur_h),
+          [next_h] "=&r"(next_h), [v_out] "=&r"(v_out)
+        : [rseq_off] "r"(rseq_off), [cam_slot] "r"(cam_slot), [lp] "r"(lp)
+        : "memory", "cc"
+        : empty_pop, shared_pop, miss_pop);
+    val_out = v_out;
+    return 1;
+  empty_pop:
+    return 0;
+  miss_pop:
+    return -1;
+  shared_pop:
+    return -2;
   }
 
-  static THETA_FORCE_INLINE RseqPushResult
-  try_reserve_rich_slot_rseq(RseqLaneCore& core, std::uint32_t& out_lane,
-                             std::uint64_t& out_ticket) noexcept {
+  static THETA_ALIGNED_NOINLINE WordHomePopResult try_pop_word_mc_miss_slow(
+      RseqLaneCore& core, AsymmetricParkLot& prod_park) noexcept {
+    for (int tries = 0; tries < 3; ++tries) {
+      const int resolved = core.resolve_or_assign_cons_slot_slow();
+      if (resolved < 0) {
+        return {0U, -1};
+      }
+      const auto sm1 = static_cast<std::uint32_t>(resolved);
+      std::uint64_t val = 0;
+      const int rc = try_pop_word_mc_once(core, sm1, val);
+      if (rc > 0) {
+        prod_park.notify_if_waiters();
+        return {val, 1};
+      }
+      if (rc == 0) {
+        if (sm1 == 0U &&
+            core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core.overflow_ops.load(std::memory_order_acquire) == 0U) {
+          return {0U, 0};
+        }
+        return {0U, -1};
+      }
+      if (rc == -2) {
+        return {0U, -1};
+      }
+    }
+    return {0U, -1};
+  }
+
+  static THETA_FORCE_INLINE WordHomePopResult try_pop_word_mc_home_rseq(
+      RseqLaneCore& core, AsymmetricParkLot& prod_park) noexcept {
+    const std::uint32_t sm1 = get_rseq_cons_slot_m1();
+    std::uint64_t val = 0;
+    const int rc = try_pop_word_mc_once(core, sm1, val);
+    if (rc > 0) [[likely]] {
+      prod_park.notify_if_waiters();
+      return {val, 1};
+    }
+    if (rc == 0) {
+      if (sm1 == 0U &&
+          core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+          core.overflow_ops.load(std::memory_order_acquire) == 0U) [[likely]] {
+        return {0U, 0};
+      }
+      return {0U, -1};
+    }
+    if (rc == -1) [[unlikely]] {
+      return try_pop_word_mc_miss_slow(core, prod_park);
+    }
+    return {0U, -1};
+  }
+
+  [[nodiscard]] static THETA_FORCE_INLINE RichSlotClaim
+  try_reserve_rich_once(RseqLaneCore& core, std::uint32_t sm1) noexcept {
     const std::ptrdiff_t rseq_off = __rseq_offset;
-
-  retry_rich_push:
-    {
-      std::uint64_t tmp = 0;
-      std::uint64_t slot = 0;
-      std::uint64_t cur_t = 0;
-      std::uint64_t next_t = 0;
-      // WHY ASM: (a) OS/ABI control-flow contract — Tier-1 biased slot-index
-      // reservation (64B-strided turn check + tail commit; payload constructed
-      // outside `[2f, 3f)`).
-      asm volatile goto(
-          ".pushsection __rseq_cs, \"aw?\"\n\t"
-          ".balign 32\n\t"
-          "1:\n\t"
-          ".long 0, 0\n\t"
-          ".quad 2f, (3f - 2f), 4f\n\t"
-          ".popsection\n\t"
-          "6:\n\t"
-          "leaq 1b(%%rip), %[tmp]\n\t"
-          "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
-          "2:\n\t"
-          "cmpb $0, (%[biased])\n\t"
-          "je %l[tier2_rich_push]\n\t"
-          "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
-          "movzwl 2(%[cam]), %k[slot]\n\t"
-          "incl %k[tmp]\n\t"
-          "cmpl %k[slot], %k[tmp]\n\t"
-          "jne %l[slow_rich_push]\n\t"
-          "movq (%[meta]), %[cur_t]\n\t"
-          "leaq (%[cur_t], %[cur_t]), %[next_t]\n\t"
-          "movq %[cur_t], %[tmp]\n\t"
-          "andq 32(%[meta]), %[tmp]\n\t"
-          "shlq $6, %[tmp]\n\t"
-          "addq 16(%[meta]), %[tmp]\n\t"
-          "cmpq %[next_t], (%[tmp])\n\t"
-          "jne %l[full_rich_push]\n\t"
-          "incq %[cur_t]\n\t"
-          "movq %[cur_t], (%[meta])\n\t"
-          "3:\n\t"
-          ".pushsection .text.unlikely, \"ax?\"\n\t"
-          ".long 0x53053053\n\t"
-          "4:\n\t"
-          "jmp 6b\n\t"
-          ".popsection\n\t"
-          : [tmp] "=&r"(tmp), [slot] "=&r"(slot), [cur_t] "=&r"(cur_t),
-            [next_t] "=&r"(next_t)
-          : [rseq_off] "r"(rseq_off), [biased] "r"(&core.prod_biased),
-            [cam] "r"(core.prod_cam.data()), [meta] "r"(core.meta.data())
-          : "memory", "cc"
-          : tier2_rich_push, full_rich_push, slow_rich_push);
-      out_lane = 0U;
-      out_ticket = cur_t - 1U;
-      return RseqPushResult::Pushed;
-    }
-
-  tier2_rich_push:
-    {
-      __m128i v_cpu{};  // NOLINT(misc-const-correctness)
-      std::uint64_t tmp = 0;
-      std::uint64_t slot = 0;
-      std::uint64_t cur_t = 0;
-      std::uint64_t next_t = 0;
-      std::uintptr_t lp = 0;
-      // WHY ASM: (a) OS/ABI control-flow contract — Tier-2 7-slot SSE2 CAM
-      // slot-index reservation inside `[2f, 3f)`.
-      asm volatile goto(
-          ".pushsection __rseq_cs, \"aw?\"\n\t"
-          ".balign 32\n\t"
-          "1:\n\t"
-          ".long 0, 0\n\t"
-          ".quad 2f, (3f - 2f), 4f\n\t"
-          ".popsection\n\t"
-          "6:\n\t"
-          "leaq 1b(%%rip), %[tmp]\n\t"
-          "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
-          "2:\n\t"
-          "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
-          "cmpl $8192, %k[tmp]\n\t"
-          "jae %l[slow_rich_push]\n\t"
-          "incl %k[tmp]\n\t"
-          "movd %k[tmp], %[v]\n\t"
-          "pshuflw $0, %[v], %[v]\n\t"
-          "punpcklqdq %[v], %[v]\n\t"
-          "pcmpeqw (%[cam]), %[v]\n\t"
-          "pmovmskb %[v], %k[slot]\n\t"
-          "bsfl %k[slot], %k[slot]\n\t"
-          "je %l[slow_rich_push]\n\t"
-          "shrl $1, %k[slot]\n\t"
-          "leaq -1(%[slot]), %[tmp]\n\t"
-          "shlq $8, %[tmp]\n\t"
-          "leaq (%[meta], %[tmp], 1), %[lp]\n\t"
-          "movq (%[lp]), %[cur_t]\n\t"
-          "leaq (%[cur_t], %[cur_t]), %[next_t]\n\t"
-          "movq %[cur_t], %[tmp]\n\t"
-          "andq 32(%[lp]), %[tmp]\n\t"
-          "shlq $6, %[tmp]\n\t"
-          "addq 16(%[lp]), %[tmp]\n\t"
-          "cmpq %[next_t], (%[tmp])\n\t"
-          "jne %l[full_rich_push]\n\t"
-          "incq %[cur_t]\n\t"
-          "movq %[cur_t], (%[lp])\n\t"
-          "3:\n\t"
-          ".pushsection .text.unlikely, \"ax?\"\n\t"
-          ".long 0x53053053\n\t"
-          "4:\n\t"
-          "jmp 6b\n\t"
-          ".popsection\n\t"
-          : [tmp] "=&r"(tmp), [slot] "=&r"(slot), [cur_t] "=&r"(cur_t),
-            [next_t] "=&r"(next_t), [lp] "=&r"(lp), [v] "=&x"(v_cpu)
-          : [rseq_off] "r"(rseq_off), [cam] "r"(core.prod_cam.data()),
-            [meta] "r"(core.meta.data())
-          : "memory", "cc"
-          : full_rich_push, slow_rich_push);
-      out_lane = static_cast<std::uint32_t>(slot - 1U);
-      out_ticket = cur_t - 1U;
-      return RseqPushResult::Pushed;
-    }
-
+    const std::uint16_t* const cam_slot = &core.prod_cam[sm1 + 1U];
+    LaneMeta* const lp = &core.meta[sm1];
+    std::uint64_t tmp = 0;
+    std::uint64_t chk = 0;
+    std::uint64_t cur_t = 0;
+    std::uint64_t next_t = 0;
+    // WHY ASM: (a) OS/ABI control-flow contract — Hint-First `rseq` slot-index
+    // reservation (64B-strided turn check + tail commit; payload constructed
+    // outside `[2f, 3f)`).
+    asm volatile goto(
+        ".pushsection __rseq_cs, \"aw?\"\n\t"
+        ".balign 32\n\t"
+        "1:\n\t"
+        ".long 0, 0\n\t"
+        ".quad 2f, (3f - 2f), 4f\n\t"
+        ".popsection\n\t"
+        "6:\n\t"
+        "leaq 1b(%%rip), %[tmp]\n\t"
+        "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
+        "2:\n\t"
+        "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
+        "movzwl (%[cam_slot]), %k[chk]\n\t"
+        "incl %k[tmp]\n\t"
+        "cmpl %k[chk], %k[tmp]\n\t"
+        "jne %l[miss_rich_push]\n\t"
+        "movq (%[lp]), %[cur_t]\n\t"
+        "leaq (%[cur_t], %[cur_t]), %[next_t]\n\t"
+        "movq %[cur_t], %[tmp]\n\t"
+        "andq 32(%[lp]), %[tmp]\n\t"
+        "shlq $6, %[tmp]\n\t"
+        "addq 16(%[lp]), %[tmp]\n\t"
+        "cmpq %[next_t], (%[tmp])\n\t"
+        "jne %l[full_rich_push]\n\t"
+        "leaq 1(%[cur_t]), %[next_t]\n\t"
+        "movq %[next_t], (%[lp])\n\t"
+        "3:\n\t"
+        ".pushsection .text.unlikely, \"ax?\"\n\t"
+        ".long 0x53053053\n\t"
+        "4:\n\t"
+        "jmp 6b\n\t"
+        ".popsection\n\t"
+        : [tmp] "=&r"(tmp), [chk] "=&r"(chk), [cur_t] "=&r"(cur_t),
+          [next_t] "=&r"(next_t)
+        : [rseq_off] "r"(rseq_off), [cam_slot] "r"(cam_slot), [lp] "r"(lp)
+        : "memory", "cc"
+        : full_rich_push, miss_rich_push);
+    return {cur_t, static_cast<std::int32_t>(sm1)};
   full_rich_push:
-    return RseqPushResult::Full;
-  slow_rich_push:
-    if (core.try_assign_prod_slot_slow()) {
-      goto retry_rich_push;
-    }
-    return RseqPushResult::Overflow;
+    return {0U, -1};
+  miss_rich_push:
+    return {0U, -3};
   }
 
-  template <typename StealFn>
-  static THETA_FORCE_INLINE bool try_claim_rich_pop_mc_rseq(
-      RseqLaneCore& core, std::uint32_t& out_lane, std::uint64_t& out_ticket,
-      StealFn&& steal_fn) noexcept {
-    const std::ptrdiff_t rseq_off = __rseq_offset;
-
-  retry_rich_pop:
-    {
-      std::uint64_t tmp = 0;
-      std::uint64_t slot = 0;
-      std::uint64_t cur_h = 0;
-      std::uint64_t next_h = 0;
-      // WHY ASM: (a) OS/ABI control-flow contract — Tier-1 biased consumer
-      // slot-index claim inside `[2f, 3f)` (payload moved outside `rseq`).
-      asm volatile goto(
-          ".pushsection __rseq_cs, \"aw?\"\n\t"
-          ".balign 32\n\t"
-          "1:\n\t"
-          ".long 0, 0\n\t"
-          ".quad 2f, (3f - 2f), 4f\n\t"
-          ".popsection\n\t"
-          "6:\n\t"
-          "leaq 1b(%%rip), %[tmp]\n\t"
-          "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
-          "2:\n\t"
-          "cmpb $0, (%[biased])\n\t"
-          "je %l[tier2_rich_pop]\n\t"
-          "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
-          "movzwl 2(%[cam]), %k[slot]\n\t"
-          "incl %k[tmp]\n\t"
-          "cmpl %k[slot], %k[tmp]\n\t"
-          "jne %l[slow_rich_pop]\n\t"
-          "movq 128(%[meta]), %[cur_h]\n\t"
-          "leaq 1(%[cur_h], %[cur_h]), %[next_h]\n\t"
-          "movq %[cur_h], %[tmp]\n\t"
-          "andq 152(%[meta]), %[tmp]\n\t"
-          "shlq $6, %[tmp]\n\t"
-          "addq 144(%[meta]), %[tmp]\n\t"
-          "cmpq %[next_h], (%[tmp])\n\t"
-          "jne %l[steal_rich_pop]\n\t"
-          "incq %[cur_h]\n\t"
-          "movq %[cur_h], 128(%[meta])\n\t"
-          "3:\n\t"
-          ".pushsection .text.unlikely, \"ax?\"\n\t"
-          ".long 0x53053053\n\t"
-          "4:\n\t"
-          "jmp 6b\n\t"
-          ".popsection\n\t"
-          : [tmp] "=&r"(tmp), [slot] "=&r"(slot), [cur_h] "=&r"(cur_h),
-            [next_h] "=&r"(next_h)
-          : [rseq_off] "r"(rseq_off), [biased] "r"(&core.cons_biased),
-            [cam] "r"(core.cons_cam.data()), [meta] "r"(core.meta.data())
-          : "memory", "cc"
-          : tier2_rich_pop, steal_rich_pop, slow_rich_pop);
-      out_lane = 0U;
-      out_ticket = cur_h - 1U;
-      return true;
-    }
-
-  tier2_rich_pop:
-    {
-      __m128i v_cpu{};  // NOLINT(misc-const-correctness)
-      std::uint64_t tmp = 0;
-      std::uint64_t slot = 0;
-      std::uint64_t cur_h = 0;
-      std::uint64_t next_h = 0;
-      std::uintptr_t lp = 0;
-      // WHY ASM: (a) OS/ABI control-flow contract — Tier-2 7-slot SSE2 CAM
-      // consumer slot-index claim inside `[2f, 3f)`.
-      asm volatile goto(
-          ".pushsection __rseq_cs, \"aw?\"\n\t"
-          ".balign 32\n\t"
-          "1:\n\t"
-          ".long 0, 0\n\t"
-          ".quad 2f, (3f - 2f), 4f\n\t"
-          ".popsection\n\t"
-          "6:\n\t"
-          "leaq 1b(%%rip), %[tmp]\n\t"
-          "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
-          "2:\n\t"
-          "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
-          "cmpl $8192, %k[tmp]\n\t"
-          "jae %l[slow_rich_pop]\n\t"
-          "incl %k[tmp]\n\t"
-          "movd %k[tmp], %[v]\n\t"
-          "pshuflw $0, %[v], %[v]\n\t"
-          "punpcklqdq %[v], %[v]\n\t"
-          "pcmpeqw (%[cam]), %[v]\n\t"
-          "pmovmskb %[v], %k[slot]\n\t"
-          "bsfl %k[slot], %k[slot]\n\t"
-          "je %l[slow_rich_pop]\n\t"
-          "shrl $1, %k[slot]\n\t"
-          "leaq -1(%[slot]), %[tmp]\n\t"
-          "shlq $8, %[tmp]\n\t"
-          "leaq (%[meta], %[tmp], 1), %[lp]\n\t"
-          "cmpb $0, 160(%[lp])\n\t"
-          "je %l[steal_rich_pop]\n\t"
-          "movq 128(%[lp]), %[cur_h]\n\t"
-          "leaq 1(%[cur_h], %[cur_h]), %[next_h]\n\t"
-          "movq %[cur_h], %[tmp]\n\t"
-          "andq 152(%[lp]), %[tmp]\n\t"
-          "shlq $6, %[tmp]\n\t"
-          "addq 144(%[lp]), %[tmp]\n\t"
-          "cmpq %[next_h], (%[tmp])\n\t"
-          "jne %l[steal_rich_pop]\n\t"
-          "incq %[cur_h]\n\t"
-          "movq %[cur_h], 128(%[lp])\n\t"
-          "3:\n\t"
-          ".pushsection .text.unlikely, \"ax?\"\n\t"
-          ".long 0x53053053\n\t"
-          "4:\n\t"
-          "jmp 6b\n\t"
-          ".popsection\n\t"
-          : [tmp] "=&r"(tmp), [slot] "=&r"(slot), [cur_h] "=&r"(cur_h),
-            [next_h] "=&r"(next_h), [lp] "=&r"(lp), [v] "=&x"(v_cpu)
-          : [rseq_off] "r"(rseq_off), [cam] "r"(core.cons_cam.data()),
-            [meta] "r"(core.meta.data())
-          : "memory", "cc"
-          : steal_rich_pop, slow_rich_pop);
-      out_lane = static_cast<std::uint32_t>(slot - 1U);
-      out_ticket = cur_h - 1U;
-      return true;
-    }
-
-  steal_rich_pop:
-    {
-      const int st = steal_fn(out_lane, out_ticket);
-      if (st < 0) {
-        goto retry_rich_pop;
+  static THETA_ALIGNED_NOINLINE RichSlotClaim
+  try_reserve_rich_slot_rseq_slow(RseqLaneCore& core) noexcept {
+    for (int tries = 0; tries < 4; ++tries) {
+      const int resolved = core.resolve_or_assign_prod_slot_slow();
+      if (resolved < 0) {
+        return {0U, -2};
       }
-      return st > 0;
+      const RichSlotClaim claim =
+          try_reserve_rich_once(core, static_cast<std::uint32_t>(resolved));
+      if (claim.lane >= -1) {
+        return claim;
+      }
     }
-  slow_rich_pop:
-    if (core.try_assign_cons_slot_slow()) {
-      goto retry_rich_pop;
+    return {0U, -2};
+  }
+
+  static THETA_FORCE_INLINE RichSlotClaim
+  try_reserve_rich_slot_rseq(RseqLaneCore& core) noexcept {
+    const RichSlotClaim claim =
+        try_reserve_rich_once(core, get_rseq_prod_slot_m1());
+    if (claim.lane >= 0) [[likely]] {
+      return claim;
     }
-    goto steal_rich_pop;
+    if (claim.lane == -1) {
+      return claim;
+    }
+    return try_reserve_rich_slot_rseq_slow(core);
+  }
+
+  [[nodiscard]] static THETA_FORCE_INLINE RichSlotClaim
+  try_claim_rich_pop_mc_once(RseqLaneCore& core, std::uint32_t sm1) noexcept {
+    const std::ptrdiff_t rseq_off = __rseq_offset;
+    const std::uint16_t* const cam_slot = &core.cons_cam[sm1 + 1U];
+    LaneMeta* const lp = &core.meta[sm1];
+    std::uint64_t tmp = 0;
+    std::uint64_t chk = 0;
+    std::uint64_t cur_h = 0;
+    std::uint64_t next_h = 0;
+    // WHY ASM: (a) OS/ABI control-flow contract — Hint-First consumer `rseq`
+    // slot-index claim inside `[2f, 3f)` (payload moved outside `rseq`).
+    asm volatile goto(
+        ".pushsection __rseq_cs, \"aw?\"\n\t"
+        ".balign 32\n\t"
+        "1:\n\t"
+        ".long 0, 0\n\t"
+        ".quad 2f, (3f - 2f), 4f\n\t"
+        ".popsection\n\t"
+        "6:\n\t"
+        "leaq 1b(%%rip), %[tmp]\n\t"
+        "movq %[tmp], %%fs:8(%[rseq_off])\n\t"
+        "2:\n\t"
+        "movl %%fs:4(%[rseq_off]), %k[tmp]\n\t"
+        "movzwl (%[cam_slot]), %k[chk]\n\t"
+        "incl %k[tmp]\n\t"
+        "cmpl %k[chk], %k[tmp]\n\t"
+        "jne %l[miss_rich_pop]\n\t"
+        "cmpb $0, 160(%[lp])\n\t"
+        "je %l[shared_rich_pop]\n\t"
+        "movq 128(%[lp]), %[cur_h]\n\t"
+        "leaq 1(%[cur_h], %[cur_h]), %[next_h]\n\t"
+        "movq %[cur_h], %[tmp]\n\t"
+        "andq 152(%[lp]), %[tmp]\n\t"
+        "shlq $6, %[tmp]\n\t"
+        "addq 144(%[lp]), %[tmp]\n\t"
+        "cmpq %[next_h], (%[tmp])\n\t"
+        "jne %l[empty_rich_pop]\n\t"
+        "leaq 1(%[cur_h]), %[next_h]\n\t"
+        "movq %[next_h], 128(%[lp])\n\t"
+        "3:\n\t"
+        ".pushsection .text.unlikely, \"ax?\"\n\t"
+        ".long 0x53053053\n\t"
+        "4:\n\t"
+        "jmp 6b\n\t"
+        ".popsection\n\t"
+        : [tmp] "=&r"(tmp), [chk] "=&r"(chk), [cur_h] "=&r"(cur_h),
+          [next_h] "=&r"(next_h)
+        : [rseq_off] "r"(rseq_off), [cam_slot] "r"(cam_slot), [lp] "r"(lp)
+        : "memory", "cc"
+        : empty_rich_pop, shared_rich_pop, miss_rich_pop);
+    return {cur_h, static_cast<std::int32_t>(sm1)};
+  empty_rich_pop:
+    return {0U, -1};
+  miss_rich_pop:
+    return {0U, -2};
+  shared_rich_pop:
+    return {0U, -3};
+  }
+
+  static THETA_ALIGNED_NOINLINE RichSlotClaim
+  try_claim_rich_pop_mc_miss_slow(RseqLaneCore& core) noexcept {
+    for (int tries = 0; tries < 3; ++tries) {
+      const int resolved = core.resolve_or_assign_cons_slot_slow();
+      if (resolved < 0) {
+        return {0U, -3};
+      }
+      const auto sm1 = static_cast<std::uint32_t>(resolved);
+      const RichSlotClaim claim = try_claim_rich_pop_mc_once(core, sm1);
+      if (claim.lane >= 0) {
+        return claim;
+      }
+      if (claim.lane == -1) {
+        if (sm1 == 0U &&
+            core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core.overflow_ops.load(std::memory_order_acquire) == 0U) {
+          return {0U, -1};
+        }
+        return {0U, -3};
+      }
+      if (claim.lane == -3) {
+        return {0U, -3};
+      }
+    }
+    return {0U, -3};
+  }
+
+  static THETA_FORCE_INLINE RichSlotClaim
+  try_claim_rich_pop_mc_home_rseq(RseqLaneCore& core) noexcept {
+    const std::uint32_t sm1 = get_rseq_cons_slot_m1();
+    const RichSlotClaim claim = try_claim_rich_pop_mc_once(core, sm1);
+    if (claim.lane >= 0) [[likely]] {
+      return claim;
+    }
+    if (claim.lane == -1) {
+      if (sm1 == 0U &&
+          core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+          core.overflow_ops.load(std::memory_order_acquire) == 0U) [[likely]] {
+        return {0U, -1};
+      }
+      return {0U, -3};
+    }
+    if (claim.lane == -2) [[unlikely]] {
+      return try_claim_rich_pop_mc_miss_slow(core);
+    }
+    return {0U, -3};
   }
 #else
   static RseqPushResult try_push_word_rseq(RseqLaneCore& /*core*/,
@@ -643,26 +512,19 @@ struct ArchBackend {
     return RseqPushResult::Overflow;
   }
 
-  template <typename StealFn>
-  static bool try_pop_word_mc_rseq(RseqLaneCore& /*core*/,
-                                   AsymmetricParkLot& /*prod_park*/,
-                                   std::uint64_t& /*out*/,
-                                   StealFn&& /*steal_fn*/) noexcept {
-    return false;
+  static WordHomePopResult try_pop_word_mc_home_rseq(
+      RseqLaneCore& /*core*/, AsymmetricParkLot& /*prod_park*/) noexcept {
+    return {0U, -1};
   }
 
-  static RseqPushResult try_reserve_rich_slot_rseq(
-      RseqLaneCore& /*core*/, std::uint32_t& /*out_lane*/,
-      std::uint64_t& /*out_ticket*/) noexcept {
-    return RseqPushResult::Overflow;
+  static RichSlotClaim try_reserve_rich_slot_rseq(
+      RseqLaneCore& /*core*/) noexcept {
+    return {0U, -2};
   }
 
-  template <typename StealFn>
-  static bool try_claim_rich_pop_mc_rseq(RseqLaneCore& /*core*/,
-                                         std::uint32_t& /*out_lane*/,
-                                         std::uint64_t& /*out_ticket*/,
-                                         StealFn&& /*steal_fn*/) noexcept {
-    return false;
+  static RichSlotClaim try_claim_rich_pop_mc_home_rseq(
+      RseqLaneCore& /*core*/) noexcept {
+    return {0U, -3};
   }
 #endif
 };

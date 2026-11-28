@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <theta/arch.hpp>
 #include <theta/queue/detail/common.hpp>
@@ -25,6 +27,12 @@
 #endif
 
 namespace theta::queue::detail {
+
+#if THETA_OS_LINUX && (THETA_ARCH_X86_64 || THETA_ARCH_AARCH64) && \
+    !THETA_QUEUE_SANITIZED
+[[gnu::visibility("hidden")]] __thread std::uint8_t g_rseq_slot_m1[2]
+    __attribute__((tls_model("initial-exec"))) = {0U, 0U};
+#endif
 
 namespace {
 
@@ -500,6 +508,13 @@ StripedParkLotBase::park_unclaimed_epoch(StripedParkState* s, std::uint32_t ep,
     std::size_t cap, bool multi_consumer) {
   lane_cap = cap;
   lane_buf = aligned_alloc_uninit<std::uint64_t>(kMaxRseqPreferred * cap);
+  rich_turn_base = nullptr;
+  {
+    const ColdSpinGuard guard(cam_lock);
+    rich_lane_init_mask = 0U;
+  }
+  high_water_prod.store(1U, std::memory_order_relaxed);
+  high_water_cons.store(1U, std::memory_order_relaxed);
   const std::uint64_t m = cap - 1U;
   THETA_SCALAR_LOOP
   for (std::size_t i = 0; i < kMaxRseqPreferred; ++i) {
@@ -519,15 +534,22 @@ StripedParkLotBase::park_unclaimed_epoch(StripedParkState* s, std::uint32_t ep,
     std::uint64_t* base_turn_ptr) noexcept {
   lane_cap = cap;
   lane_buf = nullptr;
+  rich_turn_base = base_turn_ptr;
+  {
+    const ColdSpinGuard guard(cam_lock);
+    rich_lane_init_mask = 1U;
+  }
+  high_water_prod.store(1U, std::memory_order_relaxed);
+  high_water_cons.store(1U, std::memory_order_relaxed);
   const std::uint64_t m = cap - 1U;
   constexpr std::size_t kU64PerTurnLine = 64U / sizeof(std::uint64_t);
   THETA_SCALAR_LOOP
+  for (std::size_t j = 0; j < cap; ++j) {
+    base_turn_ptr[j * kU64PerTurnLine] = static_cast<std::uint64_t>(j) * 2ULL;
+  }
+  THETA_SCALAR_LOOP
   for (std::size_t i = 0; i < kMaxRseqPreferred; ++i) {
     std::uint64_t* const lt = base_turn_ptr + (i * cap * kU64PerTurnLine);
-    THETA_SCALAR_LOOP
-    for (std::size_t j = 0; j < cap; ++j) {
-      lt[j * kU64PerTurnLine] = static_cast<std::uint64_t>(j) * 2ULL;
-    }
     meta[i].data_prod = lt;
     meta[i].cap_prod = cap;
     meta[i].mask_prod = m;
@@ -542,6 +564,7 @@ StripedParkLotBase::park_unclaimed_epoch(StripedParkState* s, std::uint32_t ep,
 [[gnu::noinline, gnu::aligned(64)]] void RseqLaneCore::destroy() noexcept {
   aligned_free_uninit(lane_buf);
   lane_buf = nullptr;
+  rich_turn_base = nullptr;
   lane_cap = 0U;
   prod_biased = 0U;
   cons_biased = 0U;
@@ -550,8 +573,9 @@ StripedParkLotBase::park_unclaimed_epoch(StripedParkState* s, std::uint32_t ep,
 [[gnu::noinline, gnu::aligned(64)]] std::size_t RseqLaneCore::approx_size()
     const noexcept {
   std::size_t total = 0U;
+  const std::uint8_t hw = high_water_prod.load(std::memory_order_acquire);
   THETA_SCALAR_LOOP
-  for (std::size_t i = 0; i < kMaxRseqPreferred; ++i) {
+  for (std::size_t i = 0; i < hw; ++i) {
     const std::uint64_t h = __atomic_load_n(&meta[i].head, __ATOMIC_ACQUIRE);
     const std::uint64_t t = __atomic_load_n(&meta[i].tail, __ATOMIC_ACQUIRE);
     if (t > h) {
@@ -562,62 +586,110 @@ StripedParkLotBase::park_unclaimed_epoch(StripedParkState* s, std::uint32_t ep,
   return total;
 }
 
+namespace {
+
+// Borrow-free 64-bit GPR SWAR lookup across `cam[1..15]` for `target` in
+// `[1 .. 8192]` (bit 15 guaranteed zero).
+[[nodiscard]] THETA_FORCE_INLINE std::uint32_t find_cam15_slot_fast(
+    const std::uint16_t* cam, std::uint16_t target) noexcept {
+  const std::uint64_t b =
+      static_cast<std::uint64_t>(target) * 0x0001000100010001ULL;
+  std::uint64_t w0 = 0;
+  std::memcpy(&w0, cam, sizeof(w0));
+  const std::uint64_t z0 =
+      ((w0 ^ b) | 0x8000800080008000ULL) - 0x0001000100010001ULL;
+  const std::uint64_t m0 = (~z0) & 0x8000800080000000ULL;
+  if (m0 != 0U) {
+    return static_cast<std::uint32_t>(std::countr_zero(m0) >> 4U);
+  }
+  THETA_SCALAR_LOOP
+  for (std::uint32_t grp = 1U; grp < 4U; ++grp) {
+    std::uint64_t w = 0;
+    std::memcpy(&w, cam + (grp * 4U), sizeof(w));
+    const std::uint64_t z =
+        ((w ^ b) | 0x8000800080008000ULL) - 0x0001000100010001ULL;
+    const std::uint64_t m = (~z) & 0x8000800080008000ULL;
+    if (m != 0U) {
+      return (grp * 4U) + static_cast<std::uint32_t>(std::countr_zero(m) >> 4U);
+    }
+  }
+  return 0U;
+}
+
+}  // namespace
+
 // Returns: `1` if `head_cache` refreshed with free space, `0` if lane is
-// genuinely full, `-1` if current CPU does not own a preferred slot.
-[[gnu::noinline, gnu::aligned(64)]] int
-RseqLaneCore::refresh_push_state_slow() noexcept {
+// genuinely full, `-1` if `sm1` no longer matches current CPU.
+[[gnu::noinline, gnu::aligned(64)]] int RseqLaneCore::refresh_push_state_slow(
+    std::uint32_t sm1) noexcept {
   const std::int32_t cpu = ArchBackend::current_cpu();
-  if (cpu >= 0 && cpu < kMaxTrackedQueueCpus) {
+  if (cpu >= 0 && cpu < kMaxTrackedQueueCpus && sm1 < kMaxRseqPreferred) {
     const auto target = static_cast<std::uint16_t>(cpu + 1);
-    THETA_SCALAR_LOOP
-    for (std::uint8_t s = 1; s <= kMaxRseqPreferred; ++s) {
-      if (__atomic_load_n(&prod_cam[s], __ATOMIC_RELAXED) == target) {
-        LaneMeta& m = meta[s - 1U];
-        const std::uint64_t h = __atomic_load_n(&m.head, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&m.head_cache, h, __ATOMIC_RELAXED);
-        if ((__atomic_load_n(&m.tail, __ATOMIC_RELAXED) - h) >= lane_cap) {
-          return 0;
-        }
-        return 1;
+    if (__atomic_load_n(&prod_cam[sm1 + 1U], __ATOMIC_RELAXED) == target) {
+      LaneMeta& m = meta[sm1];
+      const std::uint64_t h = __atomic_load_n(&m.head, __ATOMIC_ACQUIRE);
+      __atomic_store_n(&m.head_cache, h, __ATOMIC_RELAXED);
+      if ((__atomic_load_n(&m.tail, __ATOMIC_RELAXED) - h) >= lane_cap) {
+        return 0;
       }
+      return 1;
     }
   }
   return -1;
 }
 
-[[gnu::noinline, gnu::aligned(64)]] bool
-RseqLaneCore::try_assign_prod_slot_slow() noexcept {
+[[gnu::noinline, gnu::aligned(64)]] int
+RseqLaneCore::resolve_or_assign_prod_slot_slow() noexcept {
   const std::int32_t cpu = ArchBackend::current_cpu();
-  if (cpu >= 0 && cpu < kMaxTrackedQueueCpus &&
-      num_prod.load(std::memory_order_relaxed) < kMaxRseqPreferred) {
-    bool assigned = false;
-    const ColdSpinGuard guard(cam_lock);
-    const auto target = static_cast<std::uint16_t>(cpu + 1);
-    THETA_SCALAR_LOOP
-    for (std::uint8_t s = 1; s <= kMaxRseqPreferred; ++s) {
-      if (prod_cam[s] == target) {
-        assigned = true;
-        break;
-      }
-    }
-    if (!assigned) {
-      const std::uint8_t n = num_prod.load(std::memory_order_relaxed);
-      if (n < kMaxRseqPreferred) {
-        const std::uint8_t s = n + 1U;
-        __atomic_store_n(&prod_cam[s], target, __ATOMIC_RELEASE);
-        if (s == 1U) {
-          __atomic_store_n(&prod_biased, std::uint8_t{1}, __ATOMIC_RELEASE);
-        } else if (__atomic_load_n(&prod_biased, __ATOMIC_RELAXED) != 0U) {
-          __atomic_store_n(&prod_biased, std::uint8_t{0}, __ATOMIC_RELEASE);
-          (void)asymmetric_membarrier_rseq_expedited();
-        }
-        num_prod.store(s, std::memory_order_release);
-        assigned = true;
-      }
-    }
-    return assigned;
+  if (cpu < 0 || cpu >= kMaxTrackedQueueCpus) {
+    return -1;
   }
-  return false;
+  const auto target = static_cast<std::uint16_t>(cpu + 1);
+  const std::uint32_t existing = find_cam15_slot_fast(prod_cam.data(), target);
+  if (existing != 0U) {
+    set_rseq_prod_slot_m1(existing - 1U);
+    return static_cast<int>(existing - 1U);
+  }
+  if (num_prod.load(std::memory_order_relaxed) >= kMaxRseqPreferred) {
+    return -1;
+  }
+  const ColdSpinGuard guard(cam_lock);
+  THETA_SCALAR_LOOP
+  for (std::uint8_t s = 1; s <= kMaxRseqPreferred; ++s) {
+    if (prod_cam[s] == target) {
+      set_rseq_prod_slot_m1(s - 1U);
+      return static_cast<int>(s - 1U);
+    }
+  }
+  const std::uint8_t n = num_prod.load(std::memory_order_relaxed);
+  if (n >= kMaxRseqPreferred) {
+    return -1;
+  }
+  const std::uint8_t s = n + 1U;
+  const std::uint8_t idx = s - 1U;
+  const std::uint32_t bit = std::uint32_t{1} << idx;
+  if (rich_turn_base != nullptr && (rich_lane_init_mask & bit) == 0U) {
+    constexpr std::size_t kU64PerTurnLine = 64U / sizeof(std::uint64_t);
+    std::uint64_t* const lt = rich_turn_base + (static_cast<std::size_t>(idx) *
+                                                lane_cap * kU64PerTurnLine);
+    THETA_SCALAR_LOOP
+    for (std::size_t j = 0; j < lane_cap; ++j) {
+      lt[j * kU64PerTurnLine] = static_cast<std::uint64_t>(j) * 2ULL;
+    }
+    rich_lane_init_mask |= bit;
+  }
+  if (s > high_water_prod.load(std::memory_order_relaxed)) {
+    high_water_prod.store(s, std::memory_order_release);
+  }
+  __atomic_store_n(&prod_cam[s], target, __ATOMIC_RELEASE);
+  if (s == 1U) {
+    __atomic_store_n(&prod_biased, std::uint8_t{1}, __ATOMIC_RELEASE);
+  } else if (__atomic_load_n(&prod_biased, __ATOMIC_RELAXED) != 0U) {
+    __atomic_store_n(&prod_biased, std::uint8_t{0}, __ATOMIC_RELEASE);
+  }
+  num_prod.store(s, std::memory_order_release);
+  set_rseq_prod_slot_m1(idx);
+  return static_cast<int>(idx);
 }
 
 [[gnu::noinline, gnu::aligned(64)]] void
@@ -626,15 +698,18 @@ RseqLaneCore::maybe_recycle_prod_cam() noexcept {
     return;
   }
   std::uint64_t tail_sum = 0;
+  const std::uint8_t hw = high_water_prod.load(std::memory_order_relaxed);
   THETA_SCALAR_LOOP
-  for (std::size_t i = 0; i < kMaxRseqPreferred; ++i) {
+  for (std::size_t i = 0; i < hw; ++i) {
     tail_sum += __atomic_load_n(&meta[i].tail, __ATOMIC_RELAXED);
   }
   if (tail_sum == last_recycle_tail_sum &&
       num_prod.load(std::memory_order_relaxed) == kMaxRseqPreferred) {
     auto* cam_words = reinterpret_cast<std::uint64_t*>(prod_cam.data());
-    __atomic_store_n(&cam_words[0], std::uint64_t{0}, __ATOMIC_RELEASE);
-    __atomic_store_n(&cam_words[1], std::uint64_t{0}, __ATOMIC_RELEASE);
+    THETA_SCALAR_LOOP
+    for (std::size_t w = 0; w < 4U; ++w) {
+      __atomic_store_n(&cam_words[w], std::uint64_t{0}, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&prod_biased, std::uint8_t{0}, __ATOMIC_RELEASE);
     (void)asymmetric_membarrier_rseq_expedited();
     num_prod.store(0U, std::memory_order_release);
@@ -643,56 +718,75 @@ RseqLaneCore::maybe_recycle_prod_cam() noexcept {
   cam_lock.unlock();
 }
 
-[[gnu::noinline, gnu::aligned(64)]] bool
-RseqLaneCore::try_assign_cons_slot_slow() noexcept {
+[[gnu::noinline, gnu::aligned(64)]] int
+RseqLaneCore::resolve_or_assign_cons_slot_slow() noexcept {
   const std::int32_t cpu = ArchBackend::current_cpu();
-  if (cpu >= 0 && cpu < kMaxTrackedQueueCpus &&
-      num_cons.load(std::memory_order_relaxed) < kMaxRseqPreferred) {
-    bool assigned = false;
-    const ColdSpinGuard guard(cam_lock);
-    const auto target = static_cast<std::uint16_t>(cpu + 1);
-    THETA_SCALAR_LOOP
-    for (std::uint8_t s = 1; s <= kMaxRseqPreferred; ++s) {
-      if (cons_cam[s] == target) {
-        assigned = true;
-        break;
-      }
-    }
-    if (!assigned) {
-      const std::uint8_t n = num_cons.load(std::memory_order_relaxed);
-      if (n < kMaxRseqPreferred) {
-        const std::uint8_t s = n + 1U;
-        __atomic_store_n(&cons_cam[s], target, __ATOMIC_RELEASE);
-        if (s == 1U &&
-            __atomic_load_n(&meta[0].cons_exclusive, __ATOMIC_RELAXED) != 0U) {
-          __atomic_store_n(&cons_biased, std::uint8_t{1}, __ATOMIC_RELEASE);
-        } else if (__atomic_load_n(&cons_biased, __ATOMIC_RELAXED) != 0U) {
-          __atomic_store_n(&cons_biased, std::uint8_t{0}, __ATOMIC_RELEASE);
-          (void)asymmetric_membarrier_rseq_expedited();
-        }
-        num_cons.store(s, std::memory_order_release);
-        assigned = true;
-      }
-    }
-    return assigned;
+  if (cpu < 0 || cpu >= kMaxTrackedQueueCpus) {
+    return -1;
   }
-  return false;
+  const auto target = static_cast<std::uint16_t>(cpu + 1);
+  const std::uint32_t existing = find_cam15_slot_fast(cons_cam.data(), target);
+  if (existing != 0U) {
+    set_rseq_cons_slot_m1(existing - 1U);
+    return static_cast<int>(existing - 1U);
+  }
+  if (num_cons.load(std::memory_order_relaxed) >= kMaxRseqPreferred) {
+    return -1;
+  }
+  const ColdSpinGuard guard(cam_lock);
+  THETA_SCALAR_LOOP
+  for (std::uint8_t s = 1; s <= kMaxRseqPreferred; ++s) {
+    if (cons_cam[s] == target) {
+      set_rseq_cons_slot_m1(s - 1U);
+      return static_cast<int>(s - 1U);
+    }
+  }
+  const std::uint8_t n = num_cons.load(std::memory_order_relaxed);
+  if (n >= kMaxRseqPreferred) {
+    return -1;
+  }
+  const std::uint8_t s = n + 1U;
+  const std::uint8_t idx = s - 1U;
+  const std::uint32_t bit = std::uint32_t{1} << idx;
+  if (rich_turn_base != nullptr && (rich_lane_init_mask & bit) == 0U) {
+    constexpr std::size_t kU64PerTurnLine = 64U / sizeof(std::uint64_t);
+    std::uint64_t* const lt = rich_turn_base + (static_cast<std::size_t>(idx) *
+                                                lane_cap * kU64PerTurnLine);
+    THETA_SCALAR_LOOP
+    for (std::size_t j = 0; j < lane_cap; ++j) {
+      lt[j * kU64PerTurnLine] = static_cast<std::uint64_t>(j) * 2ULL;
+    }
+    rich_lane_init_mask |= bit;
+  }
+  if (s > high_water_cons.load(std::memory_order_relaxed)) {
+    high_water_cons.store(s, std::memory_order_release);
+  }
+  __atomic_store_n(&cons_cam[s], target, __ATOMIC_RELEASE);
+  if (s == 1U &&
+      __atomic_load_n(&meta[0].cons_exclusive, __ATOMIC_RELAXED) != 0U) {
+    __atomic_store_n(&cons_biased, std::uint8_t{1}, __ATOMIC_RELEASE);
+  } else if (__atomic_load_n(&cons_biased, __ATOMIC_RELAXED) != 0U) {
+    __atomic_store_n(&cons_biased, std::uint8_t{0}, __ATOMIC_RELEASE);
+  }
+  num_cons.store(s, std::memory_order_release);
+  set_rseq_cons_slot_m1(idx);
+  return static_cast<int>(idx);
 }
 
-// Returns: `1` if item stolen into `out`, `-1` if caller's own exclusive `rseq`
-// lane became non-empty (caller retries `rseq` without self-demoting
-// `cons_exclusive`), `0` if all preferred lanes are empty.
-[[gnu::noinline, gnu::aligned(64)]] int RseqLaneCore::try_steal_lane_word_slow(
-    std::uint64_t& out) noexcept {
+// Returns `{val, status}`: `status == 1` if item stolen, `-1` if caller's own
+// exclusive `rseq` lane became non-empty (caller retries `rseq` without
+// self-demoting `cons_exclusive`), `0` if all active lanes are empty.
+[[gnu::noinline, gnu::aligned(64)]] WordStealResult
+RseqLaneCore::try_steal_lane_word_slow() noexcept {
   const std::int32_t cpu = ArchBackend::current_cpu();
   const std::uint16_t self_target = (cpu >= 0 && cpu < kMaxTrackedQueueCpus)
                                         ? static_cast<std::uint16_t>(cpu + 1)
                                         : std::uint16_t{0};
+  const std::uint8_t hw = high_water_prod.load(std::memory_order_acquire);
 
   THETA_SCALAR_LOOP
-  for (std::uint8_t step = 0; step < kMaxRseqPreferred; ++step) {
-    const auto idx =
-        static_cast<std::uint8_t>((g_steal_cursor + step) % kMaxRseqPreferred);
+  for (std::uint8_t step = 0; step < hw; ++step) {
+    const auto idx = static_cast<std::uint8_t>((g_steal_cursor + step) % hw);
     LaneMeta& m = meta[idx];
     std::uint64_t h = __atomic_load_n(&m.head, __ATOMIC_ACQUIRE);
     std::uint64_t t = __atomic_load_n(&m.tail, __ATOMIC_ACQUIRE);
@@ -706,7 +800,8 @@ RseqLaneCore::try_assign_cons_slot_slow() noexcept {
           self_target != 0U &&
           __atomic_load_n(&cons_cam[idx + 1U], __ATOMIC_RELAXED) ==
               self_target) {
-        return -1;
+        set_rseq_cons_slot_m1(idx);
+        return {0U, -1};
       }
       const ColdSpinGuard guard(cam_lock);
       if (__atomic_load_n(&m.cons_steal_ready, __ATOMIC_RELAXED) == 0U) {
@@ -729,13 +824,12 @@ RseqLaneCore::try_assign_cons_slot_slow() noexcept {
       const std::uint64_t next_h = h + 1U;
       if (__atomic_compare_exchange_n(&m.head, &h, next_h, true,
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        out = val;
         g_steal_cursor = idx;
-        return 1;
+        return {val, 1};
       }
     }
   }
-  return 0;
+  return {0U, 0};
 }
 
 [[gnu::noinline, gnu::aligned(64)]] int RseqLaneCore::try_steal_rich_slot_slow(
@@ -745,11 +839,11 @@ RseqLaneCore::try_assign_cons_slot_slow() noexcept {
                                         ? static_cast<std::uint16_t>(cpu + 1)
                                         : std::uint16_t{0};
   constexpr std::size_t kU64PerTurnLine = 64U / sizeof(std::uint64_t);
+  const std::uint8_t hw = high_water_prod.load(std::memory_order_acquire);
 
   THETA_SCALAR_LOOP
-  for (std::uint8_t step = 0; step < kMaxRseqPreferred; ++step) {
-    const auto idx =
-        static_cast<std::uint8_t>((g_steal_cursor + step) % kMaxRseqPreferred);
+  for (std::uint8_t step = 0; step < hw; ++step) {
+    const auto idx = static_cast<std::uint8_t>((g_steal_cursor + step) % hw);
     LaneMeta& m = meta[idx];
     std::uint64_t h = __atomic_load_n(&m.head, __ATOMIC_ACQUIRE);
     const std::size_t off0 =
@@ -764,6 +858,7 @@ RseqLaneCore::try_assign_cons_slot_slow() noexcept {
           self_target != 0U &&
           __atomic_load_n(&cons_cam[idx + 1U], __ATOMIC_RELAXED) ==
               self_target) {
+        set_rseq_cons_slot_m1(idx);
         return -1;
       }
       const ColdSpinGuard guard(cam_lock);

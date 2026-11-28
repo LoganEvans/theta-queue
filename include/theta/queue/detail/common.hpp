@@ -126,6 +126,17 @@ inline constexpr std::memory_order kParkFastLoadOrder =
     std::memory_order_relaxed;
 #endif
 
+THETA_FORCE_INLINE void park_store_load_fence() noexcept {
+#if THETA_ARCH_X86_64 && !THETA_TSAN_ENABLED && !defined(_WIN32)
+  // WHY ASM: (b) Missing ISA/C++ construct — drains x86 Store Buffer + AMD
+  // Zen 5 Write-Coalescing Buffer against a private L1D M-state stack red-zone
+  // word (~4.8 ns vs ~14 ns pipeline-serializing `mfence`).
+  asm volatile("lock orl $0, -8(%%rsp)" ::: "memory", "cc");
+#else
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
 // Stage-1 ultra-low-latency spin (`stlf_micro_pause` on x86-64 covering
 // ~220-280 ns without 64-140 cycle `pause` quantization; 1-cycle `yield` on
 // AArch64 covering ~170-250 ns before Stage-2 `isb` avoids MSHR snoop flood).
@@ -228,7 +239,7 @@ class AsymmetricParkLot {
     if (auto* s = slot.load(kParkFastLoadOrder); s != nullptr) [[unlikely]] {
       if ((s->sleep_state.load(kParkFastLoadOrder) & kParkFenceArmedBit) != 0U)
           [[unlikely]] {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        park_store_load_fence();
         if (s->needs_wake.load(kParkFastLoadOrder) != 0U) [[unlikely]] {
           wake_active_slow(s);
         }
@@ -409,7 +420,7 @@ class StripedParkLot {
     if (auto* s = state_.load(kParkFastLoadOrder); s != nullptr) [[unlikely]] {
       if ((s->fence_state.load(kParkFastLoadOrder) & kParkFenceArmedBit) != 0U)
           [[unlikely]] {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        park_store_load_fence();
         if (s->unclaimed_waiters.load(kParkFastLoadOrder) != 0U) [[unlikely]] {
           StripedParkLotBase::wake_unclaimed_one_slow(s);
         }
@@ -430,7 +441,7 @@ class StripedParkLot {
     if (auto* s = state_.load(kParkFastLoadOrder); s != nullptr) [[unlikely]] {
       if ((s->fence_state.load(kParkFastLoadOrder) & kParkFenceArmedBit) != 0U)
           [[unlikely]] {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        park_store_load_fence();
         if (s->unclaimed_waiters.load(kParkFastLoadOrder) != 0U) [[unlikely]] {
           // Elide `FUTEX_WAKE(1)` only when `unclaimed_spinner` is actively
           // watching `head` (before `head` advances) AND `pos == head` (no
@@ -480,7 +491,7 @@ class StripedParkLot {
   std::atomic<StripedParkState*> state_{nullptr};
 };
 
-inline constexpr std::uint8_t kMaxRseqPreferred = 7U;
+inline constexpr std::uint8_t kMaxRseqPreferred = 15U;
 inline constexpr std::uint8_t kRseqScQuantum = 64U;
 inline constexpr std::int32_t kMaxTrackedQueueCpus = 8192;
 
@@ -489,6 +500,64 @@ enum class RseqPushResult : std::uint8_t {
   Full = 1,
   Overflow = 2,
 };
+
+struct WordPopResult {
+  std::uint64_t val;
+  bool ok;
+};
+
+struct WordHomePopResult {
+  std::uint64_t val;
+  std::int8_t status;  // 1 = popped, 0 = all empty, -1 = need steal/fallback
+};
+
+struct WordStealResult {
+  std::uint64_t val;
+  int status;
+};
+
+struct RichSlotClaim {
+  std::uint64_t ticket;
+  std::int32_t lane;
+};
+
+#if THETA_OS_LINUX && (THETA_ARCH_X86_64 || THETA_ARCH_AARCH64) && \
+    !THETA_QUEUE_SANITIZED
+[[gnu::visibility("hidden")]] extern __thread std::uint8_t g_rseq_slot_m1[2]
+    __attribute__((tls_model("initial-exec")));
+
+[[nodiscard]] THETA_FORCE_INLINE std::uint32_t
+get_rseq_prod_slot_m1() noexcept {
+  return g_rseq_slot_m1[0];
+}
+
+THETA_FORCE_INLINE void set_rseq_prod_slot_m1(std::uint32_t sm1) noexcept {
+  g_rseq_slot_m1[0] = static_cast<std::uint8_t>(sm1);
+}
+
+[[nodiscard]] THETA_FORCE_INLINE std::uint32_t
+get_rseq_cons_slot_m1() noexcept {
+  return g_rseq_slot_m1[1];
+}
+
+THETA_FORCE_INLINE void set_rseq_cons_slot_m1(std::uint32_t sm1) noexcept {
+  g_rseq_slot_m1[1] = static_cast<std::uint8_t>(sm1);
+}
+#else
+[[nodiscard]] THETA_FORCE_INLINE std::uint32_t
+get_rseq_prod_slot_m1() noexcept {
+  return 0U;
+}
+
+THETA_FORCE_INLINE void set_rseq_prod_slot_m1(std::uint32_t) noexcept {}
+
+[[nodiscard]] THETA_FORCE_INLINE std::uint32_t
+get_rseq_cons_slot_m1() noexcept {
+  return 0U;
+}
+
+THETA_FORCE_INLINE void set_rseq_cons_slot_m1(std::uint32_t) noexcept {}
+#endif
 
 // Exact 256-byte (`1 << 8`) lane metadata:
 //   [0..127]   Producer cache-line pair (`tail`, `head_cache`, `data_prod`,
@@ -529,27 +598,31 @@ struct alignas(64) RichTurnLine {
 };
 static_assert(sizeof(RichTurnLine) == 64);
 
-// Type-erased 2-Tier `rseq` + 7-Slot CAM state block; cold slot assignment,
-// quiescent CAM recycling (`MEMBARRIER_RSEQ`), and work-stealing state
-// transitions live out-of-line in `src/queue.cpp`.
+// Type-erased Hint-First `rseq` + 15-Slot CAM state block; cold slot
+// resolution/assignment, quiescent CAM recycling (`MEMBARRIER_RSEQ`), and
+// work-stealing state transitions live out-of-line in `src/queue.cpp`.
 struct RseqLaneCore {
   std::size_t lane_cap{0};
   std::uint64_t* lane_buf{nullptr};
+  std::uint64_t* rich_turn_base{nullptr};
 
   alignas(kHardwareDestructiveInterferenceSize)
-      std::array<std::uint16_t, 8> prod_cam{};
+      std::array<std::uint16_t, 16> prod_cam{};
   std::uint8_t prod_biased{0};
 
   alignas(kHardwareDestructiveInterferenceSize)
-      std::array<std::uint16_t, 8> cons_cam{};
+      std::array<std::uint16_t, 16> cons_cam{};
   std::uint8_t cons_biased{0};
   std::uint8_t sc_cursor{0};
   std::uint8_t sc_quantum{kRseqScQuantum};
 
   alignas(kHardwareDestructiveInterferenceSize) ColdSpinLock cam_lock;
   std::atomic<std::uint8_t> num_prod{0};
+  std::atomic<std::uint8_t> high_water_prod{1};
   std::atomic<std::uint8_t> num_cons{0};
+  std::atomic<std::uint8_t> high_water_cons{1};
   std::atomic<std::uint32_t> overflow_ops{0};
+  std::uint32_t rich_lane_init_mask THETA_QUEUE_GUARDED_BY(cam_lock){0};
   std::uint64_t last_recycle_tail_sum THETA_QUEUE_GUARDED_BY(cam_lock){0};
 
   std::array<LaneMeta, kMaxRseqPreferred> meta{};
@@ -560,11 +633,11 @@ struct RseqLaneCore {
   void destroy() noexcept;
   [[nodiscard]] std::size_t approx_size() const noexcept;
 
-  [[gnu::cold]] int refresh_push_state_slow() noexcept;
-  [[gnu::cold]] bool try_assign_prod_slot_slow() noexcept;
+  [[gnu::cold]] int refresh_push_state_slow(std::uint32_t sm1) noexcept;
+  [[gnu::cold]] int resolve_or_assign_prod_slot_slow() noexcept;
   [[gnu::cold]] void maybe_recycle_prod_cam() noexcept;
-  [[gnu::cold]] bool try_assign_cons_slot_slow() noexcept;
-  [[gnu::cold]] int try_steal_lane_word_slow(std::uint64_t& out) noexcept;
+  [[gnu::cold]] int resolve_or_assign_cons_slot_slow() noexcept;
+  [[gnu::cold]] WordStealResult try_steal_lane_word_slow() noexcept;
   [[gnu::cold]] int try_steal_rich_slot_slow(
       std::uint32_t& out_lane, std::uint64_t& out_ticket) noexcept;
 };
