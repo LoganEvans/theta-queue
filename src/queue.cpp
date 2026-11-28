@@ -770,6 +770,7 @@ RseqLaneCore::resolve_or_assign_cons_slot_slow() noexcept {
   }
   num_cons.store(s, std::memory_order_release);
   set_rseq_cons_slot_m1(idx);
+  g_steal_cursor = static_cast<std::uint8_t>(idx + 1U);
   return static_cast<int>(idx);
 }
 

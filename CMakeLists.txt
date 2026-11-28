@@ -51,7 +51,7 @@ theta_add_header_check()
 
 find_package(Threads REQUIRED)
 
-add_library(theta-queue STATIC src/queue.cpp)
+add_library(theta-queue STATIC src/queue.cpp src/portable_queue.cpp)
 add_library(theta::theta-queue ALIAS theta-queue)
 add_library(theta::queue ALIAS theta-queue)
 set_target_properties(theta-queue PROPERTIES POSITION_INDEPENDENT_CODE ON)

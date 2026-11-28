@@ -21,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <theta/arch.hpp>
+#include <theta/portable/queue.hpp>
 #include <theta/queue.hpp>
 #include <thread>
 #include <utility>
@@ -245,6 +246,79 @@ struct ThetaUMPMCAdaptor {
   int* pop() { return queue.pop(); }
 
   UMPMCQueue<int*, 9> queue{};
+};
+
+struct PortableSPSCStaticAdaptor {
+  bool try_push(int* v) { return queue.try_push(v); }
+  std::optional<int*> try_pop() { return queue.try_pop(); }
+  void push(int* v) { queue.push(v); }
+  int* pop() { return queue.pop(); }
+
+  portable::SPSCQueue<int*, kBenchQueueCapacity * 2> queue{};
+};
+
+struct PortableMPMCStaticAdaptor {
+  bool try_push(int* v) { return queue.try_push(v); }
+  std::optional<int*> try_pop() { return queue.try_pop(); }
+  void push(int* v) { queue.push(v); }
+  int* pop() { return queue.pop(); }
+
+  portable::MPMCQueue<int*, kBenchQueueCapacity> queue{};
+};
+
+struct PortableMPSCAdaptor {
+  bool try_push(int* v) { return queue.try_push(v); }
+  std::optional<int*> try_pop() { return queue.try_pop(); }
+  void push(int* v) { queue.push(v); }
+  int* pop() { return queue.pop(); }
+
+  portable::MPSCQueue<int*> queue{
+      QueueOpts{}.set_max_size(kBenchQueueCapacity)};
+};
+
+struct PortableFastMPSCAdaptor {
+  bool try_push(int* v) { return queue.try_push(v); }
+  std::optional<int*> try_pop() { return queue.try_pop(); }
+  void push(int* v) { queue.push(v); }
+  int* pop() { return queue.pop(); }
+
+  portable::FastMPSCQueue<int*, kBenchQueueCapacity> queue{};
+};
+
+struct PortableFastMPMCAdaptor {
+  bool try_push(int* v) { return queue.try_push(v); }
+  std::optional<int*> try_pop() { return queue.try_pop(); }
+  void push(int* v) { queue.push(v); }
+  int* pop() { return queue.pop(); }
+
+  portable::FastMPMCQueue<int*, kBenchQueueCapacity> queue{};
+};
+
+struct PortableUSPSCAdaptor {
+  bool try_push(int* v) { return queue.try_push(v); }
+  std::optional<int*> try_pop() { return queue.try_pop(); }
+  void push(int* v) { queue.push(v); }
+  int* pop() { return queue.pop(); }
+
+  portable::USPSCQueue<int*, 9> queue{};
+};
+
+struct PortableUMPSCAdaptor {
+  bool try_push(int* v) { return queue.try_push(v); }
+  std::optional<int*> try_pop() { return queue.try_pop(); }
+  void push(int* v) { queue.push(v); }
+  int* pop() { return queue.pop(); }
+
+  portable::UMPSCQueue<int*, 9> queue{};
+};
+
+struct PortableUMPMCAdaptor {
+  bool try_push(int* v) { return queue.try_push(v); }
+  std::optional<int*> try_pop() { return queue.try_pop(); }
+  void push(int* v) { queue.push(v); }
+  int* pop() { return queue.pop(); }
+
+  portable::UMPMCQueue<int*, 9> queue{};
 };
 
 #if defined(THETA_QUEUE_HAS_ATOMIC_QUEUE)
@@ -792,6 +866,14 @@ BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, ThetaFastMPSCAdaptor);
 BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, ThetaUSPSCAdaptor);
 BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, ThetaUMPSCAdaptor);
 BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, ThetaUMPMCAdaptor);
+BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, PortableSPSCStaticAdaptor);
+BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, PortableMPMCStaticAdaptor);
+BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, PortableFastMPMCAdaptor);
+BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, PortableMPSCAdaptor);
+BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, PortableFastMPSCAdaptor);
+BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, PortableUSPSCAdaptor);
+BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, PortableUMPSCAdaptor);
+BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, PortableUMPMCAdaptor);
 #if defined(THETA_QUEUE_HAS_ATOMIC_QUEUE)
 BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, AtomicQueueAdaptor);
 BENCHMARK_TEMPLATE(BM_SingleThreadTryRoundtrip, AtomicQueueSPSCAdaptor);
@@ -842,6 +924,16 @@ BENCHMARK_TEMPLATE(BM_CrossCorePingPong, ThetaFastMPMCAdaptor, true)
     ->UseRealTime();
 BENCHMARK_TEMPLATE(BM_CrossCorePingPong, ThetaMPSCAdaptor, true)->UseRealTime();
 BENCHMARK_TEMPLATE(BM_CrossCorePingPong, ThetaFastMPSCAdaptor, true)
+    ->UseRealTime();
+BENCHMARK_TEMPLATE(BM_CrossCorePingPong, PortableSPSCStaticAdaptor, true)
+    ->UseRealTime();
+BENCHMARK_TEMPLATE(BM_CrossCorePingPong, PortableMPMCStaticAdaptor, true)
+    ->UseRealTime();
+BENCHMARK_TEMPLATE(BM_CrossCorePingPong, PortableMPMCStaticAdaptor, false)
+    ->UseRealTime();
+BENCHMARK_TEMPLATE(BM_CrossCorePingPong, PortableFastMPMCAdaptor, true)
+    ->UseRealTime();
+BENCHMARK_TEMPLATE(BM_CrossCorePingPong, PortableFastMPSCAdaptor, true)
     ->UseRealTime();
 #if defined(THETA_QUEUE_HAS_ATOMIC_QUEUE)
 BENCHMARK_TEMPLATE(BM_CrossCorePingPong, AtomicQueueAdaptor, true)
@@ -910,6 +1002,9 @@ BENCHMARK_TEMPLATE(BM_MPSC_Try, ThetaMPMCStaticAdaptor) THETA_MPSC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPSC_Try, ThetaMPSCAdaptor) THETA_MPSC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPSC_Try, ThetaFastMPSCAdaptor) THETA_MPSC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPSC_Try, ThetaUMPSCAdaptor) THETA_MPSC_ARGS;
+BENCHMARK_TEMPLATE(BM_MPSC_Try, PortableMPSCAdaptor) THETA_MPSC_ARGS;
+BENCHMARK_TEMPLATE(BM_MPSC_Try, PortableFastMPSCAdaptor) THETA_MPSC_ARGS;
+BENCHMARK_TEMPLATE(BM_MPSC_Try, PortableUMPSCAdaptor) THETA_MPSC_ARGS;
 #if defined(THETA_QUEUE_HAS_ATOMIC_QUEUE)
 BENCHMARK_TEMPLATE(BM_MPSC_Try, AtomicQueueAdaptor) THETA_MPSC_ARGS;
 #endif
@@ -934,6 +1029,9 @@ BENCHMARK_TEMPLATE(BM_MPMC_Try, ThetaMPMCStaticAdaptor) THETA_MPMC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPMC_Try, ThetaMPMCDynamicAdaptor) THETA_MPMC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPMC_Try, ThetaFastMPMCAdaptor) THETA_MPMC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPMC_Try, ThetaUMPMCAdaptor) THETA_MPMC_ARGS;
+BENCHMARK_TEMPLATE(BM_MPMC_Try, PortableMPMCStaticAdaptor) THETA_MPMC_ARGS;
+BENCHMARK_TEMPLATE(BM_MPMC_Try, PortableFastMPMCAdaptor) THETA_MPMC_ARGS;
+BENCHMARK_TEMPLATE(BM_MPMC_Try, PortableUMPMCAdaptor) THETA_MPMC_ARGS;
 #if defined(THETA_QUEUE_HAS_ATOMIC_QUEUE)
 BENCHMARK_TEMPLATE(BM_MPMC_Try, AtomicQueueAdaptor) THETA_MPMC_ARGS;
 #endif
@@ -954,6 +1052,8 @@ BENCHMARK_TEMPLATE(BM_MPMC_Try, ThetaMutexRingAdaptor) THETA_MPMC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPMC_Blocking, ThetaMPMCStaticAdaptor) THETA_MPMC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPMC_Blocking, ThetaMPMCDynamicAdaptor) THETA_MPMC_ARGS;
 BENCHMARK_TEMPLATE(BM_MPMC_Blocking, ThetaFastMPMCAdaptor) THETA_MPMC_ARGS;
+BENCHMARK_TEMPLATE(BM_MPMC_Blocking, PortableMPMCStaticAdaptor) THETA_MPMC_ARGS;
+BENCHMARK_TEMPLATE(BM_MPMC_Blocking, PortableFastMPMCAdaptor) THETA_MPMC_ARGS;
 #if defined(THETA_QUEUE_HAS_ATOMIC_QUEUE)
 BENCHMARK_TEMPLATE(BM_MPMC_Blocking, AtomicQueueAdaptor) THETA_MPMC_ARGS;
 #endif

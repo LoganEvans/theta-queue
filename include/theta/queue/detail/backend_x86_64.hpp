@@ -285,7 +285,7 @@ struct ArchBackend {
         return {0U, -1};
       }
       if (rc == -2) {
-        return {0U, -1};
+        return try_pop_word_mc_shared_lane(core, sm1, prod_park);
       }
     }
     return {0U, -1};
@@ -308,10 +308,10 @@ struct ArchBackend {
       }
       return {0U, -1};
     }
-    if (rc == -1) [[unlikely]] {
-      return try_pop_word_mc_miss_slow(core, prod_park);
+    if (rc == -2) {
+      return try_pop_word_mc_shared_lane(core, sm1, prod_park);
     }
-    return {0U, -1};
+    return try_pop_word_mc_miss_slow(core, prod_park);
   }
 
   [[nodiscard]] static THETA_FORCE_INLINE RichSlotClaim
@@ -479,7 +479,7 @@ struct ArchBackend {
         return {0U, -3};
       }
       if (claim.lane == -3) {
-        return {0U, -3};
+        return try_claim_rich_mc_shared_lane(core, sm1);
       }
     }
     return {0U, -3};
@@ -500,10 +500,10 @@ struct ArchBackend {
       }
       return {0U, -3};
     }
-    if (claim.lane == -2) [[unlikely]] {
-      return try_claim_rich_pop_mc_miss_slow(core);
+    if (claim.lane == -3) {
+      return try_claim_rich_mc_shared_lane(core, sm1);
     }
-    return {0U, -3};
+    return try_claim_rich_pop_mc_miss_slow(core);
   }
 #else
   static RseqPushResult try_push_word_rseq(RseqLaneCore& /*core*/,

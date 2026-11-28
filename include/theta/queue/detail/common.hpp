@@ -642,6 +642,70 @@ struct RseqLaneCore {
       std::uint32_t& out_lane, std::uint64_t& out_ticket) noexcept;
 };
 
+// Shared-mode home-lane consumer fast paths (`cons_steal_ready != 0`, entered
+// only after `MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ` has permanently retired
+// `cons_exclusive` on lane `sm1`). Preserves per-consumer home-lane affinity
+// and `tail_cache` batching (`~4.5 ns` L1D-Modified `CAS`) without `rseq_cs`
+// setup or cross-lane `tail` invalidations.
+[[nodiscard]] THETA_ALIGNED_NOINLINE WordHomePopResult
+try_pop_word_mc_shared_lane(RseqLaneCore& core, std::uint32_t sm1,
+                            AsymmetricParkLot& prod_park) noexcept {
+  LaneMeta& m = core.meta[sm1];
+  if (__atomic_load_n(&m.cons_steal_ready, __ATOMIC_ACQUIRE) == 0U)
+      [[unlikely]] {
+    return {0U, -1};
+  }
+  std::uint64_t h = __atomic_load_n(&m.head, __ATOMIC_ACQUIRE);
+  std::uint64_t tc = __atomic_load_n(&m.tail_cache, __ATOMIC_ACQUIRE);
+  if (h >= tc) {
+    tc = __atomic_load_n(&m.tail, __ATOMIC_ACQUIRE);
+    if (h >= tc) {
+      if (sm1 == 0U &&
+          core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+          core.overflow_ops.load(std::memory_order_acquire) == 0U) {
+        return {0U, 0};
+      }
+      return {0U, -1};
+    }
+    __atomic_store_n(&m.tail_cache, tc, __ATOMIC_RELEASE);
+  }
+  const std::uint64_t val =
+      __atomic_load_n(&m.data_cons[h & m.mask_cons], __ATOMIC_RELAXED);
+  if (__atomic_compare_exchange_n(&m.head, &h, h + 1U, true, __ATOMIC_ACQ_REL,
+                                  __ATOMIC_ACQUIRE)) [[likely]] {
+    prod_park.notify_if_waiters();
+    return {val, 1};
+  }
+  return {0U, -1};
+}
+
+[[nodiscard]] THETA_ALIGNED_NOINLINE RichSlotClaim
+try_claim_rich_mc_shared_lane(RseqLaneCore& core, std::uint32_t sm1) noexcept {
+  constexpr std::size_t kU64PerTurnLine = 64U / sizeof(std::uint64_t);
+  LaneMeta& m = core.meta[sm1];
+  if (__atomic_load_n(&m.cons_steal_ready, __ATOMIC_ACQUIRE) == 0U)
+      [[unlikely]] {
+    return {0U, -3};
+  }
+  std::uint64_t h = __atomic_load_n(&m.head, __ATOMIC_ACQUIRE);
+  const std::size_t off =
+      static_cast<std::size_t>(h & m.mask_cons) * kU64PerTurnLine;
+  if (__atomic_load_n(&m.data_cons[off], __ATOMIC_ACQUIRE) !=
+      (h * 2ULL) + 1ULL) {
+    if (sm1 == 0U &&
+        core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+        core.overflow_ops.load(std::memory_order_acquire) == 0U) {
+      return {0U, -1};
+    }
+    return {0U, -3};
+  }
+  if (__atomic_compare_exchange_n(&m.head, &h, h + 1U, true, __ATOMIC_ACQ_REL,
+                                  __ATOMIC_ACQUIRE)) [[likely]] {
+    return {h, static_cast<std::int32_t>(sm1)};
+  }
+  return {0U, -3};
+}
+
 // Page-local cache-line index permutation: swaps low `kBits` [0..kBits-1] with
 // [kBits..2*kBits-1] so consecutive tickets bounce across >= 128B (defeating
 // both 64B false sharing and 128B L2 adjacent-line spatial prefetching) while

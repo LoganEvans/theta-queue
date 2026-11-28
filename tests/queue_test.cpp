@@ -1720,5 +1720,150 @@ TEST(ConventionsAndPeerTest, ParkFenceDisarmHysteresisAndReArmConservation) {
   }
 }
 
+// ============================================================================
+// `theta::portable::` Suite Parity, Rich Payloads, >512 Thread Churn & Overflow
+// ============================================================================
+TEST(PortableQueueTest, FullSuiteParityBulkDrainAndRichPayloads) {
+  portable::SPSCQueue<uint64_t, 64> spsc{};
+  portable::MPSCQueue<uint64_t, 64> mpsc{};
+  portable::FastMPSCQueue<uint64_t, 64> fast_mpsc{};
+  portable::MPMCQueue<uint64_t, 64> mpmc{};
+  portable::FastMPMCQueue<uint64_t, 64> fast_mpmc{};
+  portable::USPSCQueue<uint64_t, 6> uspsc{};
+  portable::UMPSCQueue<uint64_t, 6> umpsc{};
+  portable::UMPMCQueue<uint64_t, 6> umpmc{};
+
+  verify_bulk_and_drain(spsc, false);
+  verify_bulk_and_drain(mpsc, true);
+  verify_bulk_and_drain(fast_mpsc, true);
+  verify_bulk_and_drain(mpmc, true);
+  verify_bulk_and_drain(fast_mpmc, true);
+  verify_bulk_and_drain(uspsc, true);
+  verify_bulk_and_drain(umpsc, true);
+  verify_bulk_and_drain(umpmc, true);
+
+  std::atomic<int64_t> live{0};
+  {
+    portable::FastMPSCQueue<TrackedMoveOnly, 32> rich_mpsc{};
+    portable::FastMPMCQueue<TrackedMoveOnly, 32> rich_mpmc{};
+    for (uint64_t i = 1; i <= 20; ++i) {
+      ASSERT_TRUE(rich_mpsc.try_emplace(&live, i));
+      ASSERT_TRUE(rich_mpmc.try_emplace(&live, i * 10U));
+    }
+    EXPECT_EQ(live.load(), 40);
+    for (uint64_t i = 1; i <= 10; ++i) {
+      auto a = rich_mpsc.try_pop();
+      auto b = rich_mpmc.try_pop();
+      ASSERT_TRUE(a.has_value());
+      ASSERT_TRUE(b.has_value());
+      EXPECT_EQ(a->value(), i);
+      EXPECT_EQ(b->value(), i * 10U);
+    }
+  }
+  EXPECT_EQ(live.load(), 0);
+}
+
+TEST(PortableQueueTest, SequentialThreadChurnExceeding512SlotsReclaimsLane) {
+  using Peer = portable::detail::queue::PortableQueueTestPeer;
+  portable::FastMPSCQueue<uint64_t, 64> mpsc{};
+  portable::FastMPMCQueue<uint64_t, 64> mpmc{};
+
+  constexpr std::size_t kChurnThreads = arch::kTsanEnabled ? 160U : 600U;
+  uint64_t expected_sum = 0U;
+  uint64_t mpsc_sum = 0U;
+  uint64_t mpmc_sum = 0U;
+
+  for (std::size_t i = 1U; i <= kChurnThreads; ++i) {
+    expected_sum += i;
+    std::thread worker([&, i]() {
+      mpsc.push(static_cast<uint64_t>(i));
+      mpmc.push(static_cast<uint64_t>(i));
+    });
+    worker.join();
+    mpsc_sum += mpsc.pop();
+    mpmc_sum += mpmc.pop();
+  }
+
+  EXPECT_EQ(mpsc_sum, expected_sum);
+  EXPECT_EQ(mpmc_sum, expected_sum);
+  EXPECT_EQ(Peer::high_water_prod(mpsc), 1U);
+  EXPECT_EQ(Peer::high_water_prod(mpmc), 1U);
+  EXPECT_EQ(Peer::overflow_ops(mpsc), 0U);
+  EXPECT_EQ(Peer::overflow_ops(mpmc), 0U);
+}
+
+TEST(PortableQueueTest, Concurrent20ProducersOverflowAndBlockingConservation) {
+  constexpr std::size_t kProducers = arch::kTsanEnabled ? 10U : 20U;
+  constexpr uint64_t kPerProd = arch::kTsanEnabled ? 1'500U : 6'000U;
+  constexpr uint64_t kTotal = kProducers * kPerProd;
+  constexpr uint64_t kExpectedSum = (kTotal * (kTotal + 1U)) / 2U;
+
+  portable::FastMPSCQueue<uint64_t, 128> fast_mpsc{};
+  portable::FastMPMCQueue<uint64_t, 128> fast_mpmc{};
+  portable::MPMCQueue<uint64_t, 128> strict_mpmc{};
+
+  std::atomic<uint64_t> mpsc_sum{0};
+  std::atomic<uint64_t> fast_mpmc_sum{0};
+  std::atomic<uint64_t> strict_mpmc_sum{0};
+
+  std::thread mpsc_cons([&]() {
+    uint64_t acc = 0;
+    for (uint64_t i = 0; i < kTotal; ++i) {
+      acc += fast_mpsc.pop();
+    }
+    mpsc_sum.store(acc, std::memory_order_relaxed);
+  });
+
+  constexpr std::size_t kConsumers = 4U;
+  std::vector<std::thread> mpmc_consumers;
+  mpmc_consumers.reserve(kConsumers * 2U);
+  for (std::size_t c = 0; c < kConsumers; ++c) {
+    const uint64_t quota =
+        (kTotal / kConsumers) + (c == 0U ? (kTotal % kConsumers) : 0U);
+    mpmc_consumers.emplace_back([&, quota]() {
+      uint64_t acc = 0;
+      for (uint64_t i = 0; i < quota; ++i) {
+        acc += fast_mpmc.pop();
+      }
+      fast_mpmc_sum.fetch_add(acc, std::memory_order_relaxed);
+    });
+    mpmc_consumers.emplace_back([&, quota]() {
+      uint64_t acc = 0;
+      for (uint64_t i = 0; i < quota; ++i) {
+        acc += strict_mpmc.pop();
+      }
+      strict_mpmc_sum.fetch_add(acc, std::memory_order_relaxed);
+    });
+  }
+
+  std::vector<std::thread> producers;
+  producers.reserve(kProducers);
+  for (std::size_t p = 0; p < kProducers; ++p) {
+    producers.emplace_back([&, p]() {
+      const uint64_t base = (p * kPerProd) + 1U;
+      for (uint64_t i = 0; i < kPerProd; ++i) {
+        fast_mpsc.push(base + i);
+        fast_mpmc.push(base + i);
+        strict_mpmc.push(base + i);
+      }
+    });
+  }
+
+  for (auto& t : producers) {
+    t.join();
+  }
+  mpsc_cons.join();
+  for (auto& t : mpmc_consumers) {
+    t.join();
+  }
+
+  EXPECT_EQ(mpsc_sum.load(), kExpectedSum);
+  EXPECT_EQ(fast_mpmc_sum.load(), kExpectedSum);
+  EXPECT_EQ(strict_mpmc_sum.load(), kExpectedSum);
+  EXPECT_TRUE(fast_mpsc.empty());
+  EXPECT_TRUE(fast_mpmc.empty());
+  EXPECT_TRUE(strict_mpmc.empty());
+}
+
 }  // namespace
 }  // namespace theta

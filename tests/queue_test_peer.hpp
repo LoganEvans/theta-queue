@@ -5,7 +5,30 @@
 #pragma once
 
 #include <cstdint>
+#include <theta/portable/queue.hpp>
 #include <theta/queue.hpp>
+
+namespace theta::portable::detail::queue {
+
+struct PortableQueueTestPeer {
+  template <typename FastQueue>
+  [[nodiscard]] static std::uint8_t num_prod(const FastQueue& q) noexcept {
+    return q.core_.num_prod.load(std::memory_order_acquire);
+  }
+
+  template <typename FastQueue>
+  [[nodiscard]] static std::uint8_t high_water_prod(
+      const FastQueue& q) noexcept {
+    return q.core_.high_water_prod.load(std::memory_order_acquire);
+  }
+
+  template <typename FastQueue>
+  [[nodiscard]] static std::uint32_t overflow_ops(const FastQueue& q) noexcept {
+    return q.core_.overflow_ops.load(std::memory_order_acquire);
+  }
+};
+
+}  // namespace theta::portable::detail::queue
 
 namespace theta::queue::detail {
 
