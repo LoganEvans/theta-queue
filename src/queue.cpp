@@ -127,7 +127,15 @@ eager_register_queue_membarrier() noexcept {
 // - Guarantees 100% standard C++23 wakeup liveness with zero OS syscalls and
 //   zero `sleep_for` fake-barrier stalls (including across the initial lazy
 //   `state_ == nullptr` -> `non-null` transition via 100us bounded `wait_for`).
+// - Uses an intentionally non-destructed (immortal) 64-bucket static storage
+//   array so shutdown threads never hit static-destruction-order hazards, and
+//   always calls `notify_all()` so bucket hash collisions across distinct
+//   queues can never steal or drop a single-waiter notification.
 // ============================================================================
+inline constexpr std::size_t kPortableWaitBuckets = 64U;
+inline constexpr std::size_t kPortableWaitBucketMask =
+    kPortableWaitBuckets - 1U;
+
 struct alignas(kHardwareDestructiveInterferenceSize) PortableWaitBucket {
   std::mutex mtx;
   std::condition_variable cv;
@@ -135,21 +143,24 @@ struct alignas(kHardwareDestructiveInterferenceSize) PortableWaitBucket {
 
 [[nodiscard]] PortableWaitBucket& portable_wait_bucket(
     const void* addr) noexcept {
-  static std::array<PortableWaitBucket, 16> buckets{};
+  using Table = std::array<PortableWaitBucket, kPortableWaitBuckets>;
+  struct ImmortalTable {
+    alignas(Table) std::byte storage[sizeof(Table)];
+    Table* ptr;
+    ImmortalTable() noexcept
+        : ptr(::new (static_cast<void*>(storage)) Table{}) {}
+  };
+  static ImmortalTable table{};
   const auto x = reinterpret_cast<std::uintptr_t>(addr) >> 6U;
-  return buckets[(x ^ (x >> 4U)) & 15U];
+  return (*table.ptr)[(x ^ (x >> 6U)) & kPortableWaitBucketMask];
 }
 
-void portable_wake_u32(std::atomic<std::uint32_t>* addr, bool all) noexcept {
+void portable_wake_u32(std::atomic<std::uint32_t>* addr) noexcept {
   PortableWaitBucket& b = portable_wait_bucket(addr);
   {
     const std::lock_guard<std::mutex> lk(b.mtx);
   }
-  if (all) {
-    b.cv.notify_all();
-  } else {
-    b.cv.notify_one();
-  }
+  b.cv.notify_all();
 }
 
 void portable_park_u32(std::atomic<std::uint32_t>* addr,
@@ -196,7 +207,7 @@ THETA_FORCE_INLINE void wake_epoch_one(std::atomic<std::uint32_t>* addr,
 #else
   (void)mode;
 #endif
-  portable_wake_u32(addr, /*all=*/false);
+  portable_wake_u32(addr);
 }
 
 THETA_FORCE_INLINE void wake_epoch_n(std::atomic<std::uint32_t>* addr,
@@ -212,9 +223,9 @@ THETA_FORCE_INLINE void wake_epoch_n(std::atomic<std::uint32_t>* addr,
     return;
   }
 #else
-  (void)mode;
+  (void)mode, (void)count;
 #endif
-  portable_wake_u32(addr, /*all=*/(count > 1U));
+  portable_wake_u32(addr);
 }
 
 THETA_FORCE_INLINE void wake_epoch_all(std::atomic<std::uint32_t>* addr,
@@ -228,7 +239,7 @@ THETA_FORCE_INLINE void wake_epoch_all(std::atomic<std::uint32_t>* addr,
 #else
   (void)mode;
 #endif
-  portable_wake_u32(addr, /*all=*/true);
+  portable_wake_u32(addr);
 }
 
 THETA_FORCE_INLINE void park_epoch_u32(std::atomic<std::uint32_t>* addr,
@@ -271,7 +282,10 @@ State* activate_park_state_common(std::atomic<State*>& slot,
                                   bool linux_futex) noexcept {
   State* s = slot.load(std::memory_order_acquire);
   if (s == nullptr) {
-    auto* fresh = aligned_alloc_uninit<State>(1U);
+    auto* fresh = aligned_alloc_uninit_nothrow<State>(1U);
+    if (fresh == nullptr) [[unlikely]] {
+      return slot.load(std::memory_order_acquire);
+    }
     std::construct_at(fresh);
     if (slot.compare_exchange_strong(s, fresh, std::memory_order_acq_rel,
                                      std::memory_order_acquire)) {
@@ -526,6 +540,16 @@ AsymmetricParkLotBase::destroy_state_slow(AsymmetricParkState* s) noexcept {
   std::uint8_t mode = 0U;
   if (s == nullptr) [[unlikely]] {
     s = get_or_activate_state_slow(slot, linux_futex);
+    if (s == nullptr) [[unlikely]] {
+      while (turn.load(std::memory_order_acquire) != expected) {
+        if (linux_futex) {
+          ArchBackend::polite_relax();
+        } else {
+          PortableBackend::polite_relax();
+        }
+      }
+      return;
+    }
     mode = static_cast<std::uint8_t>(s->mode.load(std::memory_order_acquire));
   } else {
     mode = static_cast<std::uint8_t>(s->mode.load(std::memory_order_acquire));
@@ -818,29 +842,12 @@ StripedParkLotBase::park_unclaimed_epoch(StripedParkState* s, std::uint32_t ep,
 
 namespace {
 
-// Borrow-free 64-bit GPR SWAR lookup across `cam[1..15]` for `target` in
-// `[1 .. 8192]` (bit 15 guaranteed zero).
-[[nodiscard]] THETA_FORCE_INLINE std::uint32_t find_cam15_slot_fast(
+[[nodiscard]] THETA_FORCE_INLINE std::uint32_t find_cam15_slot_atomic(
     const std::uint16_t* cam, std::uint16_t target) noexcept {
-  const std::uint64_t b =
-      static_cast<std::uint64_t>(target) * 0x0001000100010001ULL;
-  std::uint64_t w0 = 0;
-  std::memcpy(&w0, cam, sizeof(w0));
-  const std::uint64_t z0 =
-      ((w0 ^ b) | 0x8000800080008000ULL) - 0x0001000100010001ULL;
-  const std::uint64_t m0 = (~z0) & 0x8000800080000000ULL;
-  if (m0 != 0U) {
-    return static_cast<std::uint32_t>(std::countr_zero(m0) >> 4U);
-  }
   THETA_SCALAR_LOOP
-  for (std::uint32_t grp = 1U; grp < 4U; ++grp) {
-    std::uint64_t w = 0;
-    std::memcpy(&w, cam + (grp * 4U), sizeof(w));
-    const std::uint64_t z =
-        ((w ^ b) | 0x8000800080008000ULL) - 0x0001000100010001ULL;
-    const std::uint64_t m = (~z) & 0x8000800080008000ULL;
-    if (m != 0U) {
-      return (grp * 4U) + static_cast<std::uint32_t>(std::countr_zero(m) >> 4U);
+  for (std::uint32_t s = 1U; s <= kMaxLaneCount; ++s) {
+    if (__atomic_load_n(&cam[s], __ATOMIC_ACQUIRE) == target) {
+      return s;
     }
   }
   return 0U;
@@ -876,7 +883,8 @@ RseqLaneCore::resolve_or_assign_prod_slot_slow() noexcept {
     return -1;
   }
   const auto target = static_cast<std::uint16_t>(cpu + 1);
-  const std::uint32_t existing = find_cam15_slot_fast(prod_cam.data(), target);
+  const std::uint32_t existing =
+      find_cam15_slot_atomic(prod_cam.data(), target);
   if (existing != 0U) {
     set_rseq_prod_slot_m1(tls_slot, existing - 1U);
     return static_cast<int>(existing - 1U);
@@ -887,7 +895,7 @@ RseqLaneCore::resolve_or_assign_prod_slot_slow() noexcept {
   const ColdSpinGuard guard(cam_lock);
   THETA_SCALAR_LOOP
   for (std::uint8_t s = 1; s <= kMaxLaneCount; ++s) {
-    if (prod_cam[s] == target) {
+    if (__atomic_load_n(&prod_cam[s], __ATOMIC_RELAXED) == target) {
       set_rseq_prod_slot_m1(tls_slot, s - 1U);
       return static_cast<int>(s - 1U);
     }
@@ -925,10 +933,15 @@ RseqLaneCore::maybe_recycle_prod_cam() noexcept {
   }
   if (tail_sum == last_recycle_tail_sum &&
       num_prod.load(std::memory_order_relaxed) == kMaxLaneCount) {
-    auto* cam_words = reinterpret_cast<std::uint64_t*>(prod_cam.data());
+    std::uint16_t zero = 0U;
+#if THETA_ARCH_X86_64
+    // WHY ASM: (c) >= 15% compiler codegen gap (`lcp_stall`) — materializes `0`
+    // in a GPR (`xor eax, eax; mov [dst], ax`) instead of `66 c7` (`movw $0`).
+    asm("" : "+r"(zero));
+#endif
     THETA_SCALAR_LOOP
-    for (std::size_t w = 0; w < 4U; ++w) {
-      __atomic_store_n(&cam_words[w], std::uint64_t{0}, __ATOMIC_RELEASE);
+    for (std::size_t s = 0U; s <= kMaxLaneCount; ++s) {
+      __atomic_store_n(&prod_cam[s], zero, __ATOMIC_RELEASE);
     }
     if (asymmetric_membarrier_rseq_expedited()) [[likely]] {
       num_prod.store(0U, std::memory_order_release);
@@ -948,7 +961,8 @@ RseqLaneCore::resolve_or_assign_cons_slot_slow() noexcept {
     return -1;
   }
   const auto target = static_cast<std::uint16_t>(cpu + 1);
-  const std::uint32_t existing = find_cam15_slot_fast(cons_cam.data(), target);
+  const std::uint32_t existing =
+      find_cam15_slot_atomic(cons_cam.data(), target);
   if (existing != 0U) {
     set_rseq_cons_slot_m1(tls_slot, existing - 1U);
     return static_cast<int>(existing - 1U);
@@ -959,7 +973,7 @@ RseqLaneCore::resolve_or_assign_cons_slot_slow() noexcept {
   const ColdSpinGuard guard(cam_lock);
   THETA_SCALAR_LOOP
   for (std::uint8_t s = 1; s <= kMaxLaneCount; ++s) {
-    if (cons_cam[s] == target) {
+    if (__atomic_load_n(&cons_cam[s], __ATOMIC_RELAXED) == target) {
       set_rseq_cons_slot_m1(tls_slot, s - 1U);
       return static_cast<int>(s - 1U);
     }

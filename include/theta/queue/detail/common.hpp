@@ -111,6 +111,25 @@ class THETA_QUEUE_SCOPED_LOCKABLE ColdSpinGuard {
   ColdSpinLock& lk_;
 };
 
+// Compile-time & runtime validation helper checking `[bit.pow.two]` range and
+// `cap * elem_bytes * lanes` multiplication bounds without overflow.
+[[nodiscard]] constexpr bool is_valid_pow2_cap(
+    std::size_t want, std::size_t min_cap, std::size_t elem_bytes,
+    std::size_t lanes = 1U) noexcept {
+  const std::size_t clamped = want > min_cap ? want : min_cap;
+  constexpr std::size_t kMaxPow2 = (SIZE_MAX >> 1U) + 1U;
+  if (clamped > kMaxPow2) {
+    return false;
+  }
+  const std::size_t cap = std::bit_ceil(clamped);
+  if (elem_bytes != 0U && lanes != 0U) {
+    if (cap > (SIZE_MAX / elem_bytes) / lanes) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Validates and rounds `want` up to a power of two >= `min_cap`, throwing
 // `std::bad_array_new_length` before `std::bit_ceil` precondition violation or
 // `cap * elem_bytes * lanes` multiplication wraparound.
@@ -118,29 +137,63 @@ class THETA_QUEUE_SCOPED_LOCKABLE ColdSpinGuard {
                                                      std::size_t min_cap,
                                                      std::size_t elem_bytes,
                                                      std::size_t lanes = 1U) {
-  const std::size_t clamped = want > min_cap ? want : min_cap;
-  constexpr std::size_t kMaxPow2 = (SIZE_MAX >> 1U) + 1U;
-  if (clamped > kMaxPow2) [[unlikely]] {
+  if (!is_valid_pow2_cap(want, min_cap, elem_bytes, lanes)) [[unlikely]] {
     throw std::bad_array_new_length{};
   }
-  const std::size_t cap = std::bit_ceil(clamped);
-  if (elem_bytes != 0U && lanes != 0U) {
-    if (cap > (SIZE_MAX / elem_bytes) / lanes) [[unlikely]] {
-      throw std::bad_array_new_length{};
+  return std::bit_ceil(want > min_cap ? want : min_cap);
+}
+
+#if defined(THETA_QUEUE_TEST_FAULT_INJECTION)
+inline std::atomic<std::uint32_t> g_test_fail_alloc_countdown{0U};
+
+[[nodiscard]] inline bool consume_test_alloc_fault() noexcept {
+  std::uint32_t cur =
+      g_test_fail_alloc_countdown.load(std::memory_order_relaxed);
+  while (cur != 0U) {
+    if (g_test_fail_alloc_countdown.compare_exchange_weak(
+            cur, cur - 1U, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      return cur == 1U;
     }
   }
-  return cap;
+  return false;
 }
+
+inline void maybe_throw_test_bad_alloc() {
+  if (consume_test_alloc_fault()) [[unlikely]] {
+    throw std::bad_alloc{};
+  }
+}
+#endif
 
 template <typename Elem>
 Elem* aligned_alloc_uninit(std::size_t count) {
   if (count > (SIZE_MAX / sizeof(Elem))) [[unlikely]] {
     throw std::bad_array_new_length{};
   }
+#if defined(THETA_QUEUE_TEST_FAULT_INJECTION)
+  maybe_throw_test_bad_alloc();
+#endif
   constexpr std::size_t kAlign = std::max<std::size_t>(
       kHardwareDestructiveInterferenceSize, alignof(Elem));
   return static_cast<Elem*>(
       ::operator new[](count * sizeof(Elem), std::align_val_t{kAlign}));
+}
+
+template <typename Elem>
+[[nodiscard]] Elem* aligned_alloc_uninit_nothrow(std::size_t count) noexcept {
+  if (count > (SIZE_MAX / sizeof(Elem))) [[unlikely]] {
+    return nullptr;
+  }
+#if defined(THETA_QUEUE_TEST_FAULT_INJECTION)
+  if (consume_test_alloc_fault()) [[unlikely]] {
+    return nullptr;
+  }
+#endif
+  constexpr std::size_t kAlign = std::max<std::size_t>(
+      kHardwareDestructiveInterferenceSize, alignof(Elem));
+  return static_cast<Elem*>(::operator new[](
+      count * sizeof(Elem), std::align_val_t{kAlign}, std::nothrow));
 }
 
 template <typename Elem>
@@ -149,6 +202,49 @@ void aligned_free_uninit(Elem* ptr) noexcept {
       kHardwareDestructiveInterferenceSize, alignof(Elem));
   ::operator delete[](ptr, std::align_val_t{kAlign});
 }
+
+// Zero-overhead RAII owner for `aligned_alloc_uninit` arrays so multi-buffer
+// constructors (`TurnSlotArray`, `RichLanePool`) never leak on partial
+// `bad_alloc`.
+template <typename Elem>
+class AlignedArrayPtr {
+ public:
+  constexpr AlignedArrayPtr() noexcept = default;
+
+  explicit AlignedArrayPtr(std::size_t count)
+      : ptr_(aligned_alloc_uninit<Elem>(count)) {}
+
+  ~AlignedArrayPtr() { aligned_free_uninit(ptr_); }
+
+  AlignedArrayPtr(const AlignedArrayPtr&) = delete;
+  AlignedArrayPtr& operator=(const AlignedArrayPtr&) = delete;
+
+  AlignedArrayPtr(AlignedArrayPtr&& other) noexcept
+      : ptr_(std::exchange(other.ptr_, nullptr)) {}
+
+  AlignedArrayPtr& operator=(AlignedArrayPtr&& other) noexcept {
+    if (this != &other) {
+      aligned_free_uninit(ptr_);
+      ptr_ = std::exchange(other.ptr_, nullptr);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] THETA_FORCE_INLINE Elem* get() const noexcept { return ptr_; }
+
+  [[nodiscard]] THETA_FORCE_INLINE Elem& operator[](
+      std::size_t idx) const noexcept {
+    return ptr_[idx];
+  }
+
+  void reset() noexcept {
+    aligned_free_uninit(ptr_);
+    ptr_ = nullptr;
+  }
+
+ private:
+  Elem* ptr_{nullptr};
+};
 
 // Uninitialized aligned storage for `T` so empty queue slots never require `T`
 // to be default-constructible and never run redundant constructors/destructors.

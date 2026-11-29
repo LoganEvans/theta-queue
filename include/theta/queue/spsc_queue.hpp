@@ -49,10 +49,7 @@ class BasicSPSCQueue {
   using ParkLot = typename Policy::AsymmetricPark;
 
   static_assert(kStaticBufferSize == 0 ||
-                    (kStaticBufferSize <= ((SIZE_MAX >> 1U) + 1U) &&
-                     std::bit_ceil(std::max<std::size_t>(kStaticBufferSize,
-                                                         2U)) <=
-                         (SIZE_MAX / sizeof(Slot))),
+                    is_valid_pow2_cap(kStaticBufferSize, 2U, sizeof(Slot)),
                 "kStaticBufferSize exceeds representable SPSC ring size");
 
   friend struct QueueTestPeer;

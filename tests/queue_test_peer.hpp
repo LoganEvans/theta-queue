@@ -79,6 +79,32 @@ struct QueueTestPeer {
   [[nodiscard]] static constexpr bool uses_rseq_lanes() noexcept {
     return FastQueue::kUseRseqLanes;
   }
+
+  template <typename Policy, typename T, std::size_t kCap>
+  [[nodiscard]] static std::uintptr_t spsc_cons_epoch_addr(
+      BasicSPSCQueue<Policy, T, kCap>& q) noexcept {
+    auto* s = AsymmetricParkLotBase::get_or_activate_state_slow(
+        q.cons_park_, Policy::kLinuxFutex);
+    return reinterpret_cast<std::uintptr_t>(&s->epoch);
+  }
+
+  template <typename Policy, typename T, std::size_t kCap>
+  [[nodiscard]] static std::uintptr_t mpmc_cons_stripe0_epoch_addr(
+      BasicMPMCQueue<Policy, T, kCap, QueueOrder::StrictFIFO>& q) noexcept {
+    auto* s = StripedParkLotBase::get_or_activate_state_slow(
+        q.cons_park_.state_, Policy::kLinuxFutex);
+    return reinterpret_cast<std::uintptr_t>(&s->stripes[0].epoch);
+  }
+
+#if defined(THETA_QUEUE_TEST_FAULT_INJECTION)
+  static void set_alloc_fail_countdown(std::uint32_t n) noexcept {
+    g_test_fail_alloc_countdown.store(n, std::memory_order_seq_cst);
+  }
+
+  static void clear_alloc_fail_countdown() noexcept {
+    g_test_fail_alloc_countdown.store(0U, std::memory_order_seq_cst);
+  }
+#endif
 };
 
 }  // namespace theta::queue::detail

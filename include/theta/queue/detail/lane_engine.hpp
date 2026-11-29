@@ -47,16 +47,14 @@ class RichLanePool<T, true> {
   static constexpr std::size_t kAllocElemBytes = sizeof(FusedRichSlot);
 
   void init(std::size_t total_slots) {
-    slots_ = aligned_alloc_uninit<FusedRichSlot>(total_slots);
+    AlignedArrayPtr<FusedRichSlot> s_buf(total_slots);
     for (std::size_t i = 0; i < total_slots; ++i) {
-      std::construct_at(&slots_[i].turn, std::uint64_t{0});
+      std::construct_at(&s_buf[i].turn, std::uint64_t{0});
     }
+    slots_ = std::move(s_buf);
   }
 
-  void destroy() noexcept {
-    aligned_free_uninit(slots_);
-    slots_ = nullptr;
-  }
+  void destroy() noexcept { slots_.reset(); }
 
   [[nodiscard]] THETA_FORCE_INLINE std::uint64_t* base_turn_ptr() noexcept {
     return &slots_[0].turn;
@@ -73,7 +71,7 @@ class RichLanePool<T, true> {
   }
 
  private:
-  FusedRichSlot* slots_{nullptr};
+  AlignedArrayPtr<FusedRichSlot> slots_;
 };
 
 template <typename T>
@@ -83,18 +81,18 @@ class RichLanePool<T, false> {
       std::max(sizeof(RichTurnLine), sizeof(RawSlotStorage<T>));
 
   void init(std::size_t total_slots) {
-    turns_ = aligned_alloc_uninit<RichTurnLine>(total_slots);
-    vals_ = aligned_alloc_uninit<RawSlotStorage<T>>(total_slots);
+    AlignedArrayPtr<RichTurnLine> t_buf(total_slots);
+    AlignedArrayPtr<RawSlotStorage<T>> v_buf(total_slots);
     for (std::size_t i = 0; i < total_slots; ++i) {
-      std::construct_at(&turns_[i].turn, std::uint64_t{0});
+      std::construct_at(&t_buf[i].turn, std::uint64_t{0});
     }
+    turns_ = std::move(t_buf);
+    vals_ = std::move(v_buf);
   }
 
   void destroy() noexcept {
-    aligned_free_uninit(turns_);
-    aligned_free_uninit(vals_);
-    turns_ = nullptr;
-    vals_ = nullptr;
+    turns_.reset();
+    vals_.reset();
   }
 
   [[nodiscard]] THETA_FORCE_INLINE std::uint64_t* base_turn_ptr() noexcept {
@@ -112,8 +110,8 @@ class RichLanePool<T, false> {
   }
 
  private:
-  RichTurnLine* turns_{nullptr};
-  RawSlotStorage<T>* vals_{nullptr};
+  AlignedArrayPtr<RichTurnLine> turns_;
+  AlignedArrayPtr<RawSlotStorage<T>> vals_;
 };
 
 // ============================================================================
@@ -134,10 +132,6 @@ class RichLanePool<T, false> {
 template <typename Policy, QueueElement T, std::size_t kStaticBufferSize,
           bool kMultiConsumer, typename FallbackQueue>
 class LaneEngine {
-  static_assert(kStaticBufferSize == 0 ||
-                    std::has_single_bit(kStaticBufferSize),
-                "kStaticBufferSize must be 0 (dynamic) or a power of 2 >= 1");
-
   friend struct QueueTestPeer;
   using Backend = typename Policy::Backend;
   using ParkLot = typename Policy::AsymmetricPark;
@@ -153,6 +147,15 @@ class LaneEngine {
       Policy::kLinuxFutex && Backend::kHasLanes;
   static constexpr std::size_t kSlotAllocBytes =
       kWord8Trivial ? sizeof(std::uint64_t) : RichLanePool<T>::kAllocElemBytes;
+
+  static_assert(
+      kStaticBufferSize == 0 ||
+          (std::has_single_bit(kStaticBufferSize) &&
+           is_valid_pow2_cap(kStaticBufferSize, 1U, kSlotAllocBytes,
+                             kUseLanes ? kMaxLaneCount : 1U) &&
+           is_valid_pow2_cap(kStaticBufferSize, 1U,
+                             TurnSlotArray<T, Backend>::kAllocElemBytes)),
+      "kStaticBufferSize must be 0 (dynamic) or a representable power of 2");
 
   static std::size_t resolve_lane_cap(const QueueOpts& opts) {
     if constexpr (kStaticBufferSize != 0) {
@@ -183,9 +186,15 @@ class LaneEngine {
 
   [[nodiscard]] static THETA_FORCE_INLINE T
   unpack_word(std::uint64_t w) noexcept {
-    T out;
-    std::memcpy(static_cast<void*>(std::addressof(out)), &w, sizeof(T));
-    return out;
+    if constexpr (sizeof(T) == sizeof(std::uint64_t)) {
+      return std::bit_cast<T>(w);
+    } else {
+      struct RawBytes {
+        std::array<std::byte, sizeof(T)> bytes;
+      } raw{};
+      std::memcpy(raw.bytes.data(), &w, sizeof(T));
+      return std::bit_cast<T>(raw);
+    }
   }
 
   LaneEngine(const QueueOpts& opts, std::size_t cap) : fallback_(opts) {
@@ -803,11 +812,10 @@ class LaneEngine {
     const bool has_overflow =
         (core_.overflow_ops.load(std::memory_order_acquire) != 0U);
     if (quantum_expired && has_overflow) [[unlikely]] {
-      T fb_item;
-      if (fallback_.try_pop(fb_item)) {
+      if (std::optional<T> fb_item = fallback_.try_pop(); fb_item.has_value()) {
         core_.sc_quantum = kLaneScQuantum - 1U;
         prod_park_.notify_if_waiters();
-        return {pack_word(fb_item), true};
+        return {pack_word(*fb_item), true};
       }
     }
 
@@ -837,11 +845,10 @@ class LaneEngine {
       }
     }
     if (has_overflow) {
-      T fb_item;
-      if (fallback_.try_pop(fb_item)) {
+      if (std::optional<T> fb_item = fallback_.try_pop(); fb_item.has_value()) {
         core_.sc_quantum = kLaneScQuantum - 1U;
         prod_park_.notify_if_waiters();
-        return {pack_word(fb_item), true};
+        return {pack_word(*fb_item), true};
       }
     }
     return {0U, false};
@@ -1048,10 +1055,10 @@ class LaneEngine {
     for (;;) {
       if (core_.overflow_ops.load(std::memory_order_acquire) != 0U)
           [[unlikely]] {
-        T fb_item;
-        if (fallback_.try_pop(fb_item)) {
+        if (std::optional<T> fb_item = fallback_.try_pop();
+            fb_item.has_value()) {
           prod_park_.notify_if_waiters();
-          return {pack_word(fb_item), true};
+          return {pack_word(*fb_item), true};
         }
       }
       const WordStealResult st = core_.try_steal_lane_word_slow();

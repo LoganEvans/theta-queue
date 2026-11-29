@@ -230,6 +230,12 @@ BasicAsymmetricParkLot<kLinuxFutex>::wait_slot_until_ref(
   std::uint8_t mode = 0U;
   if (s == nullptr) [[unlikely]] {
     s = AsymmetricParkLotBase::get_or_activate_state_slow(slot, kLinuxFutex);
+    if (s == nullptr) [[unlikely]] {
+      while (!pred()) {
+        SpinBackend::polite_relax();
+      }
+      return;
+    }
     mode = static_cast<std::uint8_t>(s->mode.load(std::memory_order_acquire));
   } else {
     mode = static_cast<std::uint8_t>(s->mode.load(std::memory_order_acquire));
@@ -405,14 +411,13 @@ class TurnSlotArray<T, Backend, true> {
  public:
   static constexpr std::size_t kAllocElemBytes = sizeof(FusedSlot);
 
-  explicit TurnSlotArray(std::size_t cap)
-      : slots_(aligned_alloc_uninit<FusedSlot>(cap)) {
+  explicit TurnSlotArray(std::size_t cap) : slots_(cap) {
     for (std::size_t i = 0; i < cap; ++i) {
       std::construct_at(&slots_[i].turn, std::uint64_t{0});
     }
   }
 
-  ~TurnSlotArray() { aligned_free_uninit(slots_); }
+  ~TurnSlotArray() = default;
 
   TurnSlotArray(const TurnSlotArray&) = delete;
   TurnSlotArray& operator=(const TurnSlotArray&) = delete;
@@ -437,26 +442,22 @@ class TurnSlotArray<T, Backend, true> {
   }
 
  private:
-  FusedSlot* const slots_;
+  AlignedArrayPtr<FusedSlot> slots_;
 };
 
 template <typename T, typename Backend>
 class TurnSlotArray<T, Backend, false> {
  public:
-  static constexpr std::size_t kAllocElemBytes = sizeof(RawSlotStorage<T>);
+  static constexpr std::size_t kAllocElemBytes =
+      std::max(sizeof(std::atomic<std::uint64_t>), sizeof(RawSlotStorage<T>));
 
-  explicit TurnSlotArray(std::size_t cap)
-      : turns_(aligned_alloc_uninit<std::atomic<std::uint64_t>>(cap)),
-        vals_(aligned_alloc_uninit<RawSlotStorage<T>>(cap)) {
+  explicit TurnSlotArray(std::size_t cap) : turns_(cap), vals_(cap) {
     for (std::size_t i = 0; i < cap; ++i) {
       std::construct_at(&turns_[i], std::uint64_t{0});
     }
   }
 
-  ~TurnSlotArray() {
-    aligned_free_uninit(turns_);
-    aligned_free_uninit(vals_);
-  }
+  ~TurnSlotArray() = default;
 
   TurnSlotArray(const TurnSlotArray&) = delete;
   TurnSlotArray& operator=(const TurnSlotArray&) = delete;
@@ -482,8 +483,8 @@ class TurnSlotArray<T, Backend, false> {
   }
 
  private:
-  std::atomic<std::uint64_t>* const turns_;
-  RawSlotStorage<T>* const vals_;
+  AlignedArrayPtr<std::atomic<std::uint64_t>> turns_;
+  AlignedArrayPtr<RawSlotStorage<T>> vals_;
 };
 
 // ============================================================================
@@ -681,9 +682,13 @@ using DefaultQueuePolicy = PortablePolicy;
 template <typename Policy, QueueElement T, std::size_t kStaticBufferSize,
           bool kConsumerStriped>
 class StrictFifoRingBase {
-  static_assert(kStaticBufferSize == 0 ||
-                    std::has_single_bit(kStaticBufferSize),
-                "kStaticBufferSize must be 0 (dynamic) or a power of 2 >= 1");
+  static_assert(
+      kStaticBufferSize == 0 ||
+          (std::has_single_bit(kStaticBufferSize) &&
+           is_valid_pow2_cap(
+               kStaticBufferSize, 1U,
+               TurnSlotArray<T, typename Policy::Backend>::kAllocElemBytes)),
+      "kStaticBufferSize must be 0 (dynamic) or a representable power of 2");
 
  protected:
   using Backend = typename Policy::Backend;

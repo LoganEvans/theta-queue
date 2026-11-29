@@ -51,7 +51,7 @@ class BasicMPSCQueue : public StrictFifoRingBase<Policy, T, kStaticBufferSize,
   using Base::try_push;
 
   static constexpr std::size_t next_pow_2(std::size_t val) {
-    return checked_pow2_cap(val, 2U, 1U);
+    return checked_pow2_cap(val, 1U, 1U);
   }
 
   BasicMPSCQueue() : Base() {}

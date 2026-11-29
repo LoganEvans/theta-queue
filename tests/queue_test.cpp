@@ -2502,5 +2502,547 @@ TEST(AuditReproducerTest,
   }
 }
 
+// ============================================================================
+// Round-2 Audit Regression & Invariant Tests (`AuditRound2Test`)
+// ============================================================================
+
+template <typename UQ>
+consteval bool check_unbounded_noexcept_contract() {
+  using T = typename UQ::value_type;
+  return !noexcept(std::declval<UQ&>().emplace(std::declval<T&&>())) &&
+         !noexcept(std::declval<UQ&>().push(std::declval<const T&>())) &&
+         !noexcept(std::declval<UQ&>().push(std::declval<T&&>())) &&
+         !noexcept(std::declval<UQ&>().try_push(std::declval<const T&>())) &&
+         !noexcept(std::declval<UQ&>().try_push(std::declval<T&&>())) &&
+         !noexcept(std::declval<UQ&>().try_push_bulk(std::span<const T>{})) &&
+         !noexcept(std::declval<UQ&>().try_push_bulk(
+             static_cast<const T*>(nullptr), std::size_t{0})) &&
+         noexcept(std::declval<UQ&>().try_pop()) &&
+         noexcept(std::declval<UQ&>().pop()) &&
+         noexcept(std::declval<const UQ&>().size()) &&
+         noexcept(std::declval<const UQ&>().empty()) &&
+         std::is_nothrow_destructible_v<UQ>;
+}
+
+static_assert(check_unbounded_noexcept_contract<USPSCQueue<uint64_t, 2>>());
+static_assert(check_unbounded_noexcept_contract<UMPSCQueue<uint64_t, 2>>());
+static_assert(check_unbounded_noexcept_contract<UMPMCQueue<uint64_t, 2>>());
+static_assert(check_unbounded_noexcept_contract<
+              arch::portable::USPSCQueue<uint64_t, 2>>());
+static_assert(check_unbounded_noexcept_contract<
+              arch::portable::UMPSCQueue<uint64_t, 2>>());
+static_assert(check_unbounded_noexcept_contract<
+              arch::portable::UMPMCQueue<uint64_t, 2>>());
+#if THETA_QUEUE_HAS_LINUX_RSEQ_BACKEND
+static_assert(check_unbounded_noexcept_contract<
+              arch::linux_rseq::USPSCQueue<uint64_t, 2>>());
+static_assert(check_unbounded_noexcept_contract<
+              arch::linux_rseq::UMPSCQueue<uint64_t, 2>>());
+static_assert(check_unbounded_noexcept_contract<
+              arch::linux_rseq::UMPMCQueue<uint64_t, 2>>());
+#endif
+
+// Compile-time static-capacity bounds & `MPSCQueue::next_pow_2` consistency.
+static_assert(MPSCQueue<uint64_t>::next_pow_2(0U) == 1U);
+static_assert(MPSCQueue<uint64_t>::next_pow_2(1U) == 1U);
+static_assert(MPSCQueue<uint64_t>::next_pow_2(2U) == 2U);
+static_assert(MPSCQueue<uint64_t>::next_pow_2(3U) == 4U);
+static_assert(queue::detail::is_valid_pow2_cap(64U, 1U, sizeof(Payload256)));
+static_assert(!queue::detail::is_valid_pow2_cap(std::size_t{1} << 61U, 1U,
+                                                sizeof(uint64_t)));
+static_assert(!queue::detail::is_valid_pow2_cap((SIZE_MAX >> 1U) + 2U, 1U, 1U));
+static_assert(!queue::detail::is_valid_pow2_cap(std::size_t{1} << 56U, 1U,
+                                                sizeof(Payload256)));
+static_assert(!queue::detail::is_valid_pow2_cap(std::size_t{1} << 53U, 1U,
+                                                sizeof(Payload256), 15U));
+
+template <typename UQ>
+void verify_unbounded_slab_oom_safety() {
+  using Peer = queue::detail::QueueTestPeer;
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() noexcept { Peer::clear_alloc_fail_countdown(); }
+  } guard;
+
+  std::atomic<int64_t> live{0};
+  {
+    UQ q;  // `kLgSlab == 2` (`kSlabCap == 4`)
+    for (uint64_t i = 0U; i < 3U; ++i) {
+      q.emplace(&live, 10U + i);
+    }
+
+    // 1. Final slot of Slab 0 (`((t + 1) & kMask) == 0`): eager next-slab
+    //    warming (`try_advance_tail_slab_nothrow`) MUST NOT throw after slot 3
+    //    has already been committed!
+    Peer::set_alloc_fail_countdown(1U);
+    EXPECT_NO_THROW(q.push(TrackedMoveOnly{&live, 13U}));
+    Peer::clear_alloc_fail_countdown();
+    EXPECT_EQ(q.size(), 4U);
+
+    // 2. Pushing element 4 (`Slab 1` boundary) when heap allocation fails MUST
+    //    throw `std::bad_alloc` without orphaning a `tail_` ticket or leaking!
+    Peer::set_alloc_fail_countdown(1U);
+    EXPECT_THROW(q.push(TrackedMoveOnly{&live, 999U}), std::bad_alloc);
+    Peer::clear_alloc_fail_countdown();
+    EXPECT_EQ(q.size(), 4U);
+
+    Peer::set_alloc_fail_countdown(1U);
+    EXPECT_THROW((void)q.try_push(TrackedMoveOnly{&live, 998U}),
+                 std::bad_alloc);
+    Peer::clear_alloc_fail_countdown();
+    EXPECT_EQ(q.size(), 4U);
+
+    // 3. Consumer `try_pop()` across the slab boundary (`retire_full_slab` when
+    //    `s->next == nullptr`) MUST succeed `noexcept` even if heap allocation
+    //    would fail!
+    Peer::set_alloc_fail_countdown(1U);
+    for (uint64_t i = 0U; i < 4U; ++i) {
+      const auto v = q.try_pop();
+      ASSERT_TRUE(v.has_value());
+      EXPECT_EQ(v->value(), 10U + i);
+    }
+    EXPECT_FALSE(q.try_pop().has_value());
+    Peer::clear_alloc_fail_countdown();
+    EXPECT_EQ(live.load(), 0);
+
+    // 4. Subsequent pushes across multiple new slabs recover cleanly (`0`
+    //    wedged tickets).
+    for (uint64_t i = 0U; i < 12U; ++i) {
+      q.emplace(&live, 100U + i);
+    }
+    for (uint64_t i = 0U; i < 12U; ++i) {
+      const auto v = q.try_pop();
+      ASSERT_TRUE(v.has_value());
+      EXPECT_EQ(v->value(), 100U + i);
+    }
+    EXPECT_EQ(live.load(), 0);
+
+    // 5. Queue destruction at a slab boundary with active OOM fault injection
+    //    must never allocate or `std::terminate()`.
+    for (uint64_t i = 0U; i < 4U; ++i) {
+      q.emplace(&live, 200U + i);
+    }
+    Peer::set_alloc_fail_countdown(1U);
+  }
+  Peer::clear_alloc_fail_countdown();
+  EXPECT_EQ(live.load(), 0);
+}
+
+template <typename UQ>
+void verify_unbounded_bulk_oom_strong_guarantee() {
+  using Peer = queue::detail::QueueTestPeer;
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() noexcept { Peer::clear_alloc_fail_countdown(); }
+  } guard;
+
+  UQ q;  // `kLgSlab == 2` (`kSlabCap == 4`), 1 initial slab free (`0..3`)
+  std::array<uint64_t, 10> batch{};
+  for (std::size_t i = 0U; i < batch.size(); ++i) {
+    batch[i] = 500U + i;
+  }
+
+  // `batch` of 10 requires 2 additional slabs (`Slab 1` for `4..7` and `Slab 2`
+  // for `8..9`). Failing on the 2nd slab allocation must throw `std::bad_alloc`
+  // with ZERO items committed and ZERO leaked slabs!
+  Peer::set_alloc_fail_countdown(2U);
+  EXPECT_THROW((void)q.try_push_bulk(std::span<const uint64_t>{batch}),
+               std::bad_alloc);
+  Peer::clear_alloc_fail_countdown();
+  EXPECT_EQ(q.size(), 0U);
+  EXPECT_FALSE(q.try_pop().has_value());
+
+  ASSERT_EQ(q.try_push_bulk(std::span<const uint64_t>{batch}), batch.size());
+  for (std::size_t i = 0U; i < batch.size(); ++i) {
+    ASSERT_EQ(q.try_pop(), 500U + i);
+  }
+  EXPECT_TRUE(q.empty());
+}
+
+TEST(AuditRound2Test, UnboundedSlabOomExceptionSafetyAndZeroConsumerAlloc) {
+  verify_unbounded_slab_oom_safety<USPSCQueue<TrackedMoveOnly, 2>>();
+  verify_unbounded_slab_oom_safety<UMPSCQueue<TrackedMoveOnly, 2>>();
+  verify_unbounded_slab_oom_safety<UMPMCQueue<TrackedMoveOnly, 2>>();
+  verify_unbounded_slab_oom_safety<
+      arch::portable::USPSCQueue<TrackedMoveOnly, 2>>();
+  verify_unbounded_slab_oom_safety<
+      arch::portable::UMPSCQueue<TrackedMoveOnly, 2>>();
+  verify_unbounded_slab_oom_safety<
+      arch::portable::UMPMCQueue<TrackedMoveOnly, 2>>();
+
+  verify_unbounded_bulk_oom_strong_guarantee<USPSCQueue<uint64_t, 2>>();
+  verify_unbounded_bulk_oom_strong_guarantee<UMPSCQueue<uint64_t, 2>>();
+  verify_unbounded_bulk_oom_strong_guarantee<UMPMCQueue<uint64_t, 2>>();
+  verify_unbounded_bulk_oom_strong_guarantee<
+      arch::portable::USPSCQueue<uint64_t, 2>>();
+  verify_unbounded_bulk_oom_strong_guarantee<
+      arch::portable::UMPSCQueue<uint64_t, 2>>();
+  verify_unbounded_bulk_oom_strong_guarantee<
+      arch::portable::UMPMCQueue<uint64_t, 2>>();
+
+  // Concurrent multi-producer `UMPMCQueue` slab growth under injected OOM +
+  // lazy `ParkState` OOM fallback (`activate_park_state_common`).
+  {
+    using Peer = queue::detail::QueueTestPeer;
+    UMPMCQueue<uint64_t, 2> mq;
+    constexpr std::size_t kProds = 4U;
+    constexpr std::size_t kPerProd = 60U;
+    std::atomic<uint64_t> prod_sum{0};
+    std::atomic<uint64_t> cons_sum{0};
+    std::atomic<std::size_t> done_prods{0};
+
+    std::vector<std::thread> prods;
+    prods.reserve(kProds);
+    for (std::size_t p = 0U; p < kProds; ++p) {
+      prods.emplace_back([&, p] {
+        for (std::size_t i = 1U; i <= kPerProd; ++i) {
+          const uint64_t v = (p * 1000U) + i;
+          if ((i % 7U) == 0U) {
+            Peer::set_alloc_fail_countdown(1U);
+          }
+          for (;;) {
+            try {
+              mq.push(v);
+              break;
+            } catch (const std::bad_alloc&) {
+              Peer::clear_alloc_fail_countdown();
+            }
+          }
+          prod_sum.fetch_add(v, std::memory_order_relaxed);
+        }
+        done_prods.fetch_add(1U, std::memory_order_release);
+      });
+    }
+
+    std::thread cons([&] {
+      uint64_t acc = 0U;
+      while (done_prods.load(std::memory_order_acquire) < kProds ||
+             !mq.empty()) {
+        if (auto v = mq.try_pop(); v.has_value()) {
+          acc += *v;
+        } else {
+          std::this_thread::yield();
+        }
+      }
+      cons_sum.store(acc, std::memory_order_release);
+    });
+
+    for (auto& t : prods) {
+      t.join();
+    }
+    Peer::clear_alloc_fail_countdown();
+    cons.join();
+    while (auto rem = mq.try_pop()) {
+      cons_sum.fetch_add(*rem, std::memory_order_relaxed);
+    }
+    EXPECT_EQ(cons_sum.load(), prod_sum.load());
+
+    // Lazy `ParkState` OOM fallback: blocking `pop()` must politely spin and
+    // succeed `noexcept` without `std::terminate()` if `ParkState` alloc fails.
+    MPMCQueue<uint64_t, 4> bq;
+    SPSCQueue<uint64_t, 4> sq;
+    Peer::set_alloc_fail_countdown(1U);
+    std::thread delayed_mpmc([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      bq.push(42U);
+    });
+    EXPECT_EQ(bq.pop(), 42U);
+    delayed_mpmc.join();
+
+    Peer::set_alloc_fail_countdown(1U);
+    std::thread delayed_spsc([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      sq.push(84U);
+    });
+    EXPECT_EQ(sq.pop(), 84U);
+    delayed_spsc.join();
+    Peer::clear_alloc_fail_countdown();
+  }
+}
+
+TEST(AuditRound2Test, LargePayloadPartialAllocFailureDoesNotLeakTurnsBuffer) {
+  using Peer = queue::detail::QueueTestPeer;
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() noexcept { Peer::clear_alloc_fail_countdown(); }
+  } guard;
+
+  // 1. Exact Round-2 `OneGiBSlot` reproducer (under ASan/TSan, `bspot` sets
+  //    `allocator_may_return_null=0`, so `countdown(2U)` lets `turns_` allocate
+  //    on the sanitizer heap and throws `std::bad_alloc` on the 256 GiB `vals_`
+  //    allocation without triggering sanitizer `abort()`).
+  struct alignas(64) OneGiBSlot {
+    std::array<std::byte, (std::size_t{1} << 30)> bytes;
+  };
+#if THETA_QUEUE_SANITIZED
+  Peer::set_alloc_fail_countdown(2U);
+#endif
+  EXPECT_THROW(
+      {
+        MPMCQueue<OneGiBSlot> q(QueueOpts{}.set_max_size(256));
+        (void)q;
+      },
+      std::bad_alloc);
+#if THETA_QUEUE_SANITIZED
+  Peer::set_alloc_fail_countdown(2U);
+#endif
+  EXPECT_THROW(
+      {
+        FastMPMCQueue<OneGiBSlot> q(QueueOpts{}.set_max_size(256));
+        (void)q;
+      },
+      std::bad_alloc);
+#if THETA_QUEUE_SANITIZED
+  Peer::set_alloc_fail_countdown(2U);
+#endif
+  EXPECT_THROW(
+      {
+        arch::portable::FastMPMCQueue<OneGiBSlot> q(
+            QueueOpts{}.set_max_size(256));
+        (void)q;
+      },
+      std::bad_alloc);
+  Peer::clear_alloc_fail_countdown();
+
+  // 2. Deterministic partial-allocation failure at every multi-buffer step
+  //    (`step = 1..4`) across `MPMCQueue`, `MPSCQueue`, and `Fast*Queue`.
+  for (std::uint32_t step = 1U; step <= 4U; ++step) {
+    Peer::set_alloc_fail_countdown(step);
+    try {
+      MPMCQueue<Payload256> q(QueueOpts{}.set_max_size(16));
+      (void)q;
+    } catch (const std::bad_alloc&) {
+    }
+    Peer::set_alloc_fail_countdown(step);
+    try {
+      MPSCQueue<Payload256> q(QueueOpts{}.set_max_size(16));
+      (void)q;
+    } catch (const std::bad_alloc&) {
+    }
+    Peer::set_alloc_fail_countdown(step);
+    try {
+      FastMPMCQueue<Payload256> q(QueueOpts{}.set_max_size(16));
+      (void)q;
+    } catch (const std::bad_alloc&) {
+    }
+    Peer::set_alloc_fail_countdown(step);
+    try {
+      arch::portable::FastMPMCQueue<Payload256> q(QueueOpts{}.set_max_size(16));
+      (void)q;
+    } catch (const std::bad_alloc&) {
+    }
+    Peer::set_alloc_fail_countdown(step);
+    try {
+      arch::portable::FastMPMCQueue<TrackedMoveOnly> q(
+          QueueOpts{}.set_max_size(16));
+      (void)q;
+    } catch (const std::bad_alloc&) {
+    }
+  }
+  Peer::clear_alloc_fail_countdown();
+}
+
+TEST(AuditRound2Test, WordLaneSupportsNonDefaultAndNonAssignableQueueElements) {
+  struct StrongOrderId {
+    std::uint64_t id;
+    explicit StrongOrderId(std::uint64_t v) noexcept : id(v) {}
+    StrongOrderId() = delete;
+    StrongOrderId(const StrongOrderId&) = default;
+    StrongOrderId(StrongOrderId&&) = default;
+    StrongOrderId& operator=(const StrongOrderId&) = delete;
+    StrongOrderId& operator=(StrongOrderId&&) = delete;
+  };
+  static_assert(QueueElement<StrongOrderId>);
+  static_assert(sizeof(StrongOrderId) == 8U &&
+                std::is_trivially_copyable_v<StrongOrderId>);
+
+  struct StrongTag32 {
+    std::uint32_t tag;
+    explicit StrongTag32(std::uint32_t v) noexcept : tag(v) {}
+    StrongTag32() = delete;
+    StrongTag32(const StrongTag32&) = default;
+    StrongTag32(StrongTag32&&) = default;
+    StrongTag32& operator=(const StrongTag32&) = delete;
+    StrongTag32& operator=(StrongTag32&&) = delete;
+  };
+  static_assert(QueueElement<StrongTag32>);
+  static_assert(sizeof(StrongTag32) == 4U &&
+                std::is_trivially_copyable_v<StrongTag32>);
+
+  struct MoveOnlyWord {
+    std::uint64_t token;
+    explicit MoveOnlyWord(std::uint64_t v) noexcept : token(v) {}
+    MoveOnlyWord() = delete;
+    MoveOnlyWord(const MoveOnlyWord&) = delete;
+    MoveOnlyWord(MoveOnlyWord&&) noexcept = default;
+    MoveOnlyWord& operator=(const MoveOnlyWord&) = delete;
+    MoveOnlyWord& operator=(MoveOnlyWord&&) = delete;
+  };
+  static_assert(QueueElement<MoveOnlyWord>);
+  static_assert(sizeof(MoveOnlyWord) == 8U &&
+                std::is_trivially_copyable_v<MoveOnlyWord>);
+
+  FastMPSCQueue<StrongOrderId, 4> fmpsc;
+  FastMPMCQueue<StrongOrderId, 4> fmpmc;
+  arch::portable::FastMPSCQueue<StrongOrderId, 4> p_fmpsc;
+  arch::portable::FastMPMCQueue<StrongOrderId, 4> p_fmpmc;
+
+  ASSERT_TRUE(fmpsc.try_emplace(101U));
+  ASSERT_TRUE(fmpmc.try_push(StrongOrderId{202U}));
+  ASSERT_TRUE(p_fmpsc.try_emplace(252U));
+  ASSERT_TRUE(p_fmpmc.try_emplace(303U));
+
+  const auto a = fmpsc.try_pop();
+  ASSERT_TRUE(a.has_value());
+  EXPECT_EQ(a->id, 101U);
+  EXPECT_EQ(fmpmc.pop().id, 202U);
+  EXPECT_EQ(p_fmpsc.pop().id, 252U);
+  std::uint64_t drained = 0;
+  EXPECT_EQ(p_fmpmc.drain([&](StrongOrderId&& x) { drained = x.id; }), 1U);
+  EXPECT_EQ(drained, 303U);
+
+  // Sub-8B (`4B`) `StrongTag32` + move-only `MoveOnlyWord` across multi-lane
+  // consumer steals and `> 15`-producer overflow into `fallback_`.
+  auto verify_overflow_and_steal = []<typename Q>(Q& q, auto make_elem,
+                                                  auto get_id) {
+    using Elem = typename Q::value_type;
+    constexpr std::size_t kProds = 18U;
+    std::barrier all_live(kProds);
+    std::atomic<std::uint64_t> expected_sum{0};
+    std::vector<std::thread> prods;
+    prods.reserve(kProds);
+    for (std::size_t p = 1U; p <= kProds; ++p) {
+      prods.emplace_back([&, p] {
+        all_live.arrive_and_wait();
+        const auto v = static_cast<std::uint64_t>(p * 10U);
+        q.emplace(make_elem(v));
+        q.push(Elem{make_elem(v + 1U)});
+        expected_sum.fetch_add((2U * v) + 1U, std::memory_order_relaxed);
+      });
+    }
+    for (auto& t : prods) {
+      t.join();
+    }
+    std::uint64_t got_sum = 0U;
+    std::size_t popped = 0U;
+    while (popped < 18U) {
+      if (auto item = q.try_pop(); item.has_value()) {
+        got_sum += get_id(*item);
+        ++popped;
+      }
+    }
+    popped += q.drain([&](Elem&& item) { got_sum += get_id(item); });
+    EXPECT_EQ(popped, kProds * 2U);
+    EXPECT_EQ(got_sum, expected_sum.load());
+  };
+
+  FastMPSCQueue<StrongOrderId, 64> ov_mpsc;
+  FastMPMCQueue<StrongTag32, 64> ov_tag;
+  arch::portable::FastMPSCQueue<MoveOnlyWord, 64> ov_p_mpsc;
+  arch::portable::FastMPMCQueue<MoveOnlyWord, 64> ov_p_mpmc;
+
+  verify_overflow_and_steal(
+      ov_mpsc, [](std::uint64_t v) { return v; },
+      [](const StrongOrderId& x) { return x.id; });
+  verify_overflow_and_steal(
+      ov_tag, [](std::uint64_t v) { return static_cast<std::uint32_t>(v); },
+      [](const StrongTag32& x) { return static_cast<std::uint64_t>(x.tag); });
+  verify_overflow_and_steal(
+      ov_p_mpsc, [](std::uint64_t v) { return v; },
+      [](const MoveOnlyWord& x) { return x.token; });
+  verify_overflow_and_steal(
+      ov_p_mpmc, [](std::uint64_t v) { return v; },
+      [](const MoveOnlyWord& x) { return x.token; });
+}
+
+TEST(AuditRound2Test, PortableWaitBucketCollisionNeverStealsSingleWakeup) {
+  using Peer = queue::detail::QueueTestPeer;
+  auto bucket_of = [](std::uintptr_t addr) noexcept -> std::size_t {
+    const std::uintptr_t x = addr >> 6U;
+    return static_cast<std::size_t>((x ^ (x >> 6U)) & 63U);
+  };
+
+  auto verify_collision = [&]<typename Q>(auto get_epoch_addr,
+                                          std::size_t align_step) {
+    constexpr std::size_t kCount = 65U;
+    std::vector<std::unique_ptr<Q>> qs;
+    qs.reserve(kCount);
+    std::array<int, 64> seen{};
+    seen.fill(-1);
+    int idx_a = -1;
+    int idx_b = -1;
+
+    for (std::size_t i = 0U; i < kCount; ++i) {
+      qs.push_back(std::make_unique<Q>());
+      const std::size_t b = bucket_of(get_epoch_addr(*qs[i]));
+      if (seen[b] != -1) {
+        idx_a = seen[b];
+        idx_b = static_cast<int>(i);
+        break;
+      }
+      seen[b] = static_cast<int>(i);
+    }
+    ASSERT_GE(idx_a, 0);
+    ASSERT_GE(idx_b, 0);
+    auto& qa = *qs[static_cast<std::size_t>(idx_a)];
+    auto& qb = *qs[static_cast<std::size_t>(idx_b)];
+
+    // Park an idle waiter `c_a` at the head of the shared `PortableWaitBucket`.
+    std::thread c_a([&] { EXPECT_EQ(qa.pop(), 999'999U); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    constexpr std::size_t kPings = 32U;
+    std::vector<std::uint64_t> wake_ns(kPings, 0U);
+    std::atomic<std::uint64_t> push_ts{0U};
+    std::barrier next_round(2);
+
+    std::thread c_b([&] {
+      for (std::size_t i = 0U; i < kPings; ++i) {
+        next_round.arrive_and_wait();
+        const uint64_t v = qb.pop();
+        const auto now = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        const std::uint64_t t0 = push_ts.load(std::memory_order_acquire);
+        wake_ns[i] = now > t0 ? (now - t0) : 0U;
+        EXPECT_EQ(v, i + 1U);
+      }
+    });
+
+    for (std::size_t i = 0U; i < kPings; ++i) {
+      if (i > 0U && align_step > 1U) {
+        for (std::size_t pad = 1U; pad < align_step; ++pad) {
+          ASSERT_TRUE(qb.try_push(0U));
+          ASSERT_EQ(qb.try_pop(), 0U);
+        }
+      }
+      next_round.arrive_and_wait();
+      std::this_thread::sleep_for(std::chrono::microseconds(150));
+      push_ts.store(static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count()),
+                    std::memory_order_release);
+      qb.push(i + 1U);
+    }
+    c_b.join();
+
+    qa.push(999'999U);
+    c_a.join();
+
+    std::sort(wake_ns.begin(), wake_ns.end());
+    const std::uint64_t median_wake_ns = wake_ns[kPings / 2U];
+    if constexpr (!arch::kTsanEnabled) {
+      EXPECT_LT(median_wake_ns, 80'000U)
+          << "Colliding PortableWaitBucket wakeup stalled near 100us timeout "
+             "(median="
+          << median_wake_ns << " ns)";
+    }
+  };
+
+  verify_collision.template operator()<arch::portable::SPSCQueue<uint64_t, 16>>(
+      [](auto& q) { return Peer::spsc_cons_epoch_addr(q); }, 1U);
+  verify_collision.template operator()<arch::portable::MPMCQueue<uint64_t, 16>>(
+      [](auto& q) { return Peer::mpmc_cons_stripe0_epoch_addr(q); }, 16U);
+}
+
 }  // namespace
 }  // namespace theta

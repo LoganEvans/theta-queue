@@ -101,6 +101,8 @@ if(BUILD_TESTING)
   include(GoogleTest)
 
   add_executable(queue_test tests/queue_test.cpp tests/queue_odr_helper.cpp)
+  target_compile_definitions(queue_test
+                             PRIVATE THETA_QUEUE_TEST_FAULT_INJECTION=1)
   target_link_libraries(queue_test PRIVATE theta::theta-queue GTest::gtest_main)
   gtest_discover_tests(queue_test)
 endif()
