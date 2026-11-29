@@ -20,6 +20,7 @@
 #include <linux/membarrier.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -29,12 +30,21 @@
 #endif
 #endif
 
+#if THETA_ARCH_X86_64
+#include <cpuid.h>
+#endif
+
 namespace theta::queue::detail {
 
 #if THETA_OS_LINUX && (THETA_ARCH_X86_64 || THETA_ARCH_AARCH64) && \
     !THETA_QUEUE_SANITIZED
 [[gnu::visibility("hidden")]] __thread std::uint8_t g_rseq_slot_m1[2]
     __attribute__((tls_model("initial-exec"))) = {0U, 0U};
+#endif
+
+#if THETA_ARCH_X86_64 && !THETA_TSAN_ENABLED
+[[gnu::visibility("hidden")]] constinit std::atomic<std::uint8_t>
+    g_x86_has_waitpkg{0U};
 #endif
 
 namespace {
@@ -76,6 +86,36 @@ eager_register_queue_membarrier() noexcept {
   register_queue_membarrier_current_mm();
   (void)::pthread_atfork(nullptr, nullptr,
                          &register_queue_membarrier_current_mm);
+#if THETA_ARCH_X86_64
+  unsigned int max_leaf = __get_cpuid_max(0U, nullptr);
+  if (max_leaf >= 7U) {
+    unsigned int eax = 0;
+    unsigned int ebx = 0;
+    unsigned int ecx = 0;
+    unsigned int edx = 0;
+    __cpuid_count(7U, 0U, eax, ebx, ecx, edx);
+    if ((ecx & (1U << 5U)) != 0U) {
+      int tsc_mode = PR_TSC_ENABLE;
+      if (::prctl(PR_GET_TSC, &tsc_mode, 0, 0, 0) == 0 &&
+          tsc_mode == PR_TSC_ENABLE) {
+        g_x86_has_waitpkg.store(1U, std::memory_order_release);
+      }
+    }
+  }
+  if (g_x86_has_waitpkg.load(std::memory_order_relaxed) == 0U) {
+    const unsigned int max_ext = __get_cpuid_max(0x80000000U, nullptr);
+    if (max_ext >= 0x80000001U) {
+      unsigned int eax = 0;
+      unsigned int ebx = 0;
+      unsigned int ecx = 0;
+      unsigned int edx = 0;
+      __cpuid(0x80000001U, eax, ebx, ecx, edx);
+      if ((ecx & (1U << 29U)) != 0U) {
+        g_x86_has_waitpkg.store(2U, std::memory_order_release);
+      }
+    }
+  }
+#endif
 }
 #endif
 
@@ -190,6 +230,59 @@ THETA_FORCE_INLINE void futex_park_adaptive_u32(
 }
 
 }  // namespace
+
+#if THETA_ARCH_X86_64 && !THETA_TSAN_ENABLED
+[[gnu::noinline, gnu::aligned(64)]] bool spin_turn_waitpkg(
+    const std::atomic<std::uint64_t>& turn, std::uint64_t expected) noexcept {
+  const auto* addr = static_cast<const void*>(&turn);
+  const std::uint8_t kind = g_x86_has_waitpkg.load(std::memory_order_relaxed);
+  if (kind == 2U) {
+    THETA_DISABLE_UNROLL
+    for (int round = 0; round < 6; ++round) {
+      // WHY ASM: (b) Missing baseline ISA construct — AMD `monitorx` (`0f 01
+      // fa`) + `mwaitx` (`0f 01 fb`, `ecx = 2` timer-enable, `ebx = 2048` TSC
+      // cycles) user-mode CPL=3 coherence monitor sleep on `&turn`.
+      asm volatile("monitorx" : : "a"(addr), "c"(0U), "d"(0U) : "memory");
+      if (turn.load(std::memory_order_acquire) == expected) {
+        return true;
+      }
+      asm volatile("mwaitx" : : "a"(0U), "c"(2U), "b"(2048U) : "memory");
+      if (turn.load(std::memory_order_acquire) == expected) {
+        return true;
+      }
+    }
+    return false;
+  }
+  THETA_DISABLE_UNROLL
+  for (int round = 0; round < 6; ++round) {
+    // WHY ASM: (b) Missing baseline ISA construct — `umonitor %rax` (`f3 0f ae
+    // f0`) arms the hardware coherence monitor on `&turn`; the subsequent
+    // acquire load closes any pre-monitor store race, and `umwait %ecx` (`f2 0f
+    // ae f1`, `ecx = 1` -> C0.1 lightweight fast-wakeup state) sleeps until the
+    // producer writes `turn` or the ~2048-cycle TSC slice expires.
+    asm volatile(".byte 0xf3, 0x0f, 0xae, 0xf0" : : "a"(addr) : "memory");
+    if (turn.load(std::memory_order_acquire) == expected) {
+      return true;
+    }
+    std::uint32_t lo = 0;
+    std::uint32_t hi = 0;
+    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    const std::uint64_t deadline =
+        ((static_cast<std::uint64_t>(hi) << 32U) | lo) + 2048ULL;
+    const auto d_lo = static_cast<std::uint32_t>(deadline);
+    const auto d_hi = static_cast<std::uint32_t>(deadline >> 32U);
+    const std::uint32_t ctrl = 1U;  // C0.1 fast-wakeup state
+    asm volatile(".byte 0xf2, 0x0f, 0xae, 0xf1"
+                 :
+                 : "c"(ctrl), "a"(d_lo), "d"(d_hi)
+                 : "memory", "cc");
+    if (turn.load(std::memory_order_acquire) == expected) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
 
 [[gnu::noinline, gnu::aligned(64)]] std::int32_t
 current_cpu_os_fallback() noexcept {

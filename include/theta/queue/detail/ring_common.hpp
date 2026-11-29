@@ -166,15 +166,27 @@ THETA_ALIGNED_NOINLINE void StripedParkLot<kStripes>::wait_ticket(
       }
       ArchBackend::stlf_micro_pause();
     }
-    THETA_DISABLE_UNROLL
-    for (int spin = 0; spin < kStripeTicketRelaxIters; ++spin) {
-      if (turn.load(std::memory_order_acquire) == expected) {
+#if THETA_ARCH_X86_64 && !THETA_TSAN_ENABLED
+    if (g_x86_has_waitpkg.load(std::memory_order_relaxed) != 0U) {
+      if (spin_turn_waitpkg(turn, expected)) {
         if (s != nullptr) [[unlikely]] {
           StripedParkLotBase::on_spin_catch(s);
         }
         return;
       }
-      ArchBackend::polite_relax();
+    } else
+#endif
+    {
+      THETA_DISABLE_UNROLL
+      for (int spin = 0; spin < kStripeTicketRelaxIters; ++spin) {
+        if (turn.load(std::memory_order_acquire) == expected) {
+          if (s != nullptr) [[unlikely]] {
+            StripedParkLotBase::on_spin_catch(s);
+          }
+          return;
+        }
+        ArchBackend::polite_relax();
+      }
     }
   }
   if (turn.load(std::memory_order_acquire) == expected) {

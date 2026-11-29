@@ -67,6 +67,12 @@ inline constexpr bool kCanBeAtomic = kIsAlwaysLockFreeAtomic<std::atomic<T>>;
 bool asymmetric_membarrier_expedited() noexcept;
 bool asymmetric_membarrier_rseq_expedited() noexcept;
 bool asymmetric_membarrier_rseq_cpu(std::int32_t target_cpu) noexcept;
+#if THETA_ARCH_X86_64 && !THETA_TSAN_ENABLED
+[[gnu::visibility("hidden")]] extern std::atomic<std::uint8_t>
+    g_x86_has_waitpkg;
+[[nodiscard]] bool spin_turn_waitpkg(const std::atomic<std::uint64_t>& turn,
+                                     std::uint64_t expected) noexcept;
+#endif
 
 // Cache-line-friendly TTAS spinlock used only on cold 1-in-N slab/lane
 // maintenance paths so `theta-queue` remains zero-external-dependency.
