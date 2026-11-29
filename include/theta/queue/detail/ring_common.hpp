@@ -33,6 +33,10 @@ THETA_FORCE_INLINE void spin_pause(std::uint32_t& iter) noexcept {
 // and latches `multi_cpu_ = 1` the instant a second CPU touches the queue.
 class alignas(kHardwareDestructiveInterferenceSize) ContentionPrefetchGate {
  public:
+  [[nodiscard]] THETA_FORCE_INLINE bool is_multi_cpu() const noexcept {
+    return multi_cpu_.load(std::memory_order_relaxed) != 0U;
+  }
+
   [[nodiscard]] THETA_FORCE_INLINE bool should_prefetch() noexcept {
     if (multi_cpu_.load(std::memory_order_relaxed) != 0U) [[likely]] {
       return true;
@@ -49,6 +53,8 @@ class alignas(kHardwareDestructiveInterferenceSize) ContentionPrefetchGate {
     }
     return false;
   }
+
+  THETA_FORCE_INLINE void note_touch() noexcept { (void)should_prefetch(); }
 
  private:
   std::atomic<std::int32_t> first_cpu_{-2};
@@ -390,6 +396,10 @@ class TurnSlotArray<T, true> {
     ArchBackend::prefetch_for_write(&slots_[phys]);
   }
 
+  THETA_FORCE_INLINE void demote_handoff(std::size_t phys) noexcept {
+    ArchBackend::demote_cacheline(&slots_[phys]);
+  }
+
   [[nodiscard]] THETA_FORCE_INLINE std::atomic<std::uint64_t>& turn(
       std::size_t phys) noexcept {
     return slots_[phys].turn;
@@ -431,6 +441,11 @@ class TurnSlotArray<T, false> {
   THETA_FORCE_INLINE void prefetch_write(std::size_t phys) noexcept {
     ArchBackend::prefetch_for_write(&turns_[phys]);
     ArchBackend::prefetch_for_write(&vals_[phys]);
+  }
+
+  THETA_FORCE_INLINE void demote_handoff(std::size_t phys) noexcept {
+    ArchBackend::demote_cacheline(&vals_[phys]);
+    ArchBackend::demote_cacheline(&turns_[phys]);
   }
 
   [[nodiscard]] THETA_FORCE_INLINE std::atomic<std::uint64_t>& turn(

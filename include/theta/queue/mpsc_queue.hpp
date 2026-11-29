@@ -100,8 +100,14 @@ class MPSCQueue {
         if (tail_.compare_exchange_weak(pos, pos + 1U,
                                         std::memory_order_relaxed,
                                         std::memory_order_acquire)) [[likely]] {
+          if ((pos & 63U) == 0U) [[unlikely]] {
+            pf_gate_.note_touch();
+          }
           slots_.storage(phys).construct(std::forward<Args>(args)...);
           slots_.turn(phys).store(expected + 1U, std::memory_order_release);
+          if (pf_gate_.is_multi_cpu()) {
+            slots_.demote_handoff(phys);
+          }
           cons_park_.notify_if_waiters();
           if (num_items != nullptr) {
             const std::uint64_t h = head_.load(std::memory_order_acquire);
@@ -229,7 +235,8 @@ class MPSCQueue {
     const std::uint64_t pos = tail_.fetch_add(1U, std::memory_order_relaxed);
     const std::size_t ring_slot = static_cast<std::size_t>(pos) & m;
     const std::size_t phys = queue::detail::remap_slot_index(ring_slot, sh);
-    if (pf_gate_.should_prefetch()) {
+    const bool multi_cpu = pf_gate_.should_prefetch();
+    if (multi_cpu) {
       slots_.prefetch_write(phys);
     }
     const std::uint64_t expected = (pos >> sh) << 1U;
@@ -240,6 +247,9 @@ class MPSCQueue {
     }
     slots_.storage(phys).construct(std::forward<Args>(args)...);
     slots_.turn(phys).store(expected + 1U, std::memory_order_release);
+    if (multi_cpu) {
+      slots_.demote_handoff(phys);
+    }
     cons_park_.notify_if_waiters();
   }
 
@@ -261,6 +271,9 @@ class MPSCQueue {
     if (slots_.turn(phys).load(std::memory_order_acquire) != expected) {
       return std::nullopt;
     }
+    if ((pos & 63U) == 0U) [[unlikely]] {
+      pf_gate_.note_touch();
+    }
     head_.store(pos + 1U, std::memory_order_release);
     std::optional<T> out{slots_.storage(phys).move_and_destroy()};
     slots_.turn(phys).store(expected + 1U, std::memory_order_release);
@@ -277,6 +290,9 @@ class MPSCQueue {
     const std::uint64_t expected = ((pos >> sh) << 1U) + 1U;
     if (slots_.turn(phys).load(std::memory_order_acquire) != expected) {
       return false;
+    }
+    if ((pos & 63U) == 0U) [[unlikely]] {
+      pf_gate_.note_touch();
     }
     head_.store(pos + 1U, std::memory_order_release);
     slots_.storage(phys).move_into_and_destroy(out);

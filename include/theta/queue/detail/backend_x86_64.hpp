@@ -66,6 +66,15 @@ struct ArchBackend {
     asm volatile("prefetchw (%0)" : : "r"(addr) : "memory");
   }
 
+  static THETA_FORCE_INLINE void demote_cacheline(const void* addr) noexcept {
+    // WHY ASM: (b) Missing baseline ISA construct — `cldemote` (`0f 1c /0`)
+    // hints Sapphire/Emerald/Granite Rapids to push a Modified cache line from
+    // private L1/L2 out to shared L3 LLC before a remote consumer's acquire
+    // load arrives (converting cross-core RFO/HitM into an L3 hit; decodes as
+    // a safe architectural HINT NOP `0f 1c /0` on older Intel and AMD Zen).
+    asm volatile("cldemote (%0)" : : "r"(addr) : "memory");
+  }
+
   [[nodiscard]] static THETA_FORCE_INLINE std::int32_t current_cpu() noexcept {
 #if THETA_HAS_LINUX_RSEQ && !THETA_QUEUE_SANITIZED
     const auto* tp = static_cast<const char*>(__builtin_thread_pointer());

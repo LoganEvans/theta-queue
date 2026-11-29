@@ -90,7 +90,8 @@ class MPMCQueue {
     const std::uint64_t pos = tail_.fetch_add(1U, std::memory_order_relaxed);
     const std::size_t ring_slot = static_cast<std::size_t>(pos) & m;
     const std::size_t phys = queue::detail::remap_slot_index(ring_slot, sh);
-    if (pf_gate_.should_prefetch()) {
+    const bool multi_cpu = pf_gate_.should_prefetch();
+    if (multi_cpu) {
       slots_.prefetch_write(phys);
     }
     const std::uint64_t expected = (pos >> sh) << 1U;
@@ -101,6 +102,9 @@ class MPMCQueue {
     }
     slots_.storage(phys).construct(std::forward<Args>(args)...);
     slots_.turn(phys).store(expected + 1U, std::memory_order_release);
+    if (multi_cpu) {
+      slots_.demote_handoff(phys);
+    }
     cons_park_.notify_consumer_ticket(ring_slot, pos, head_);
   }
 
@@ -131,8 +135,14 @@ class MPMCQueue {
         if (tail_.compare_exchange_weak(pos, pos + 1U,
                                         std::memory_order_relaxed,
                                         std::memory_order_acquire)) [[likely]] {
+          if ((pos & 63U) == 0U) [[unlikely]] {
+            pf_gate_.note_touch();
+          }
           slots_.storage(phys).construct(std::forward<Args>(args)...);
           slots_.turn(phys).store(expected + 1U, std::memory_order_release);
+          if (pf_gate_.is_multi_cpu()) {
+            slots_.demote_handoff(phys);
+          }
           cons_park_.notify_consumer_ticket(ring_slot, pos, head_);
           return true;
         }
@@ -237,6 +247,9 @@ class MPMCQueue {
         [[unlikely]] {
       wait_cons_turn(pos, ring_slot, phys, expected);
     }
+    if ((pos & 63U) == 0U) [[unlikely]] {
+      pf_gate_.note_touch();
+    }
     T out{slots_.storage(phys).move_and_destroy()};
     slots_.turn(phys).store(expected + 1U, std::memory_order_release);
     prod_park_.notify_ticket(ring_slot);
@@ -267,6 +280,9 @@ class MPMCQueue {
         if (head_.compare_exchange_weak(pos, pos + 1U,
                                         std::memory_order_relaxed,
                                         std::memory_order_acquire)) [[likely]] {
+          if ((pos & 63U) == 0U) [[unlikely]] {
+            pf_gate_.note_touch();
+          }
           std::optional<T> out{slots_.storage(phys).move_and_destroy()};
           slots_.turn(phys).store(expected + 1U, std::memory_order_release);
           prod_park_.notify_ticket(ring_slot);
@@ -298,6 +314,9 @@ class MPMCQueue {
         if (head_.compare_exchange_weak(pos, pos + 1U,
                                         std::memory_order_relaxed,
                                         std::memory_order_acquire)) [[likely]] {
+          if ((pos & 63U) == 0U) [[unlikely]] {
+            pf_gate_.note_touch();
+          }
           slots_.storage(phys).move_into_and_destroy(out);
           slots_.turn(phys).store(expected + 1U, std::memory_order_release);
           prod_park_.notify_ticket(ring_slot);

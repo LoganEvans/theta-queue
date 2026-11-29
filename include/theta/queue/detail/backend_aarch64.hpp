@@ -65,6 +65,10 @@ struct ArchBackend {
     __builtin_prefetch(addr, 1, 3);
   }
 
+  static THETA_FORCE_INLINE void demote_cacheline(const void* addr) noexcept {
+    (void)addr;
+  }
+
   [[nodiscard]] static THETA_FORCE_INLINE std::int32_t current_cpu() noexcept {
 #if THETA_HAS_LINUX_RSEQ && !THETA_QUEUE_SANITIZED
     const auto* tp = static_cast<const char*>(__builtin_thread_pointer());
