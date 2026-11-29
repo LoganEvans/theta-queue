@@ -41,12 +41,14 @@ using ::theta::queue::detail::RawSlotStorage;
 using ::theta::queue::detail::remap_slot_index;
 using ::theta::queue::detail::RichSlotClaim;
 using ::theta::queue::detail::RichTurnLine;
-using ::theta::queue::detail::WordPopResult;
+using ::theta::queue::detail::step_lane_index;
+using ::theta::queue::detail:: WordPopResult;
 using ::theta::queue::detail::WordStealResult;
+using ::theta::queue::detail::wrap_lane_index;
 
 inline constexpr std::uint32_t kMaxPortableThreads = 512U;
 inline constexpr std::uint8_t kMaxPortableLanes = 15U;
-inline constexpr std::uint8_t kPortableScQuantum = 64U;
+inline constexpr std::uint32_t kPortableScQuantum = 64U;
 
 enum class PortablePushResult : std::uint8_t {
   Pushed = 0,
@@ -65,22 +67,27 @@ struct alignas(64) PortableThreadSlot {
   std::atomic<std::uint8_t> harvester_busy{0U};
   std::atomic<std::uint8_t> owner_busy{0U};
   ColdSpinLock lifecycle_lock{};
-  std::atomic<bool> in_use{false};
+  std::atomic<std::uint32_t> in_use{0U};
   std::atomic<std::uint32_t> token{0U};
   std::uint32_t generation{0U};
   std::atomic<const void*> hazard_ptr{nullptr};
 };
 
-struct alignas(8) PortableQueueTls {
-  std::uint16_t token;
-  std::uint8_t prod_slot_m1;
-  std::uint8_t cons_slot_m1;
-  std::uint8_t steal_cursor;
-  std::uint8_t init_attempted;
-  std::uint8_t thread_exited;
-  std::uint8_t pad0;
+// Packed 16-byte TLS block:
+// - `fast` (`[0..15] = token`, `[16..23] = prod_slot_m1`, `[24..31] = cons_slot_m1`):
+//   always written as a full 32-bit `uint32_t` (`0` partial-STLF, `0` `0x66`
+//   LCP prefixes) and loaded in a single `%fs:` read with natural `[0..255]`
+//   range proofs on slot indices and zero overlap with mutable `steal_cursor`.
+struct alignas(16) PortableQueueTls {
+  std::uint32_t fast;
+  std::uint32_t steal_cursor;
+  std::uint32_t flags;
+  std::uint32_t pad;
 };
-static_assert(sizeof(PortableQueueTls) == 8);
+static_assert(sizeof(PortableQueueTls) == 16);
+
+inline constexpr std::uint32_t kPortableTlsInitAttemptedBit = 1U;
+inline constexpr std::uint32_t kPortableTlsThreadExitedBit = 2U;
 
 #if THETA_OS_LINUX
 [[gnu::visibility(
@@ -90,24 +97,45 @@ static_assert(sizeof(PortableQueueTls) == 8);
 extern thread_local PortableQueueTls g_portable_queue_tls;
 #endif
 
-[[nodiscard]] THETA_FORCE_INLINE PortableQueueTls
-get_portable_tls_fast() noexcept {
-  return g_portable_queue_tls;
+[[nodiscard]] THETA_FORCE_INLINE constexpr std::uint32_t
+pack_portable_tls_fast(std::uint16_t tok, std::uint32_t prod_sm1,
+                       std::uint32_t cons_sm1) noexcept {
+  return static_cast<std::uint32_t>(tok) | ((prod_sm1 & 0xFFU) << 16U) |
+         ((cons_sm1 & 0xFFU) << 24U);
+}
+
+[[nodiscard]] THETA_FORCE_INLINE std::uint16_t
+get_portable_token_fast() noexcept {
+  return static_cast<std::uint16_t>(g_portable_queue_tls.fast);
+}
+
+[[nodiscard]] THETA_FORCE_INLINE std::uint32_t
+get_portable_prod_slot_m1() noexcept {
+  return (g_portable_queue_tls.fast >> 16U) & 0xFFU;
+}
+
+[[nodiscard]] THETA_FORCE_INLINE std::uint32_t
+get_portable_cons_slot_m1() noexcept {
+  return g_portable_queue_tls.fast >> 24U;
 }
 
 THETA_FORCE_INLINE void set_portable_prod_slot_m1(std::uint32_t sm1) noexcept {
-  g_portable_queue_tls.prod_slot_m1 = static_cast<std::uint8_t>(sm1);
+  const std::uint32_t cur = g_portable_queue_tls.fast;
+  g_portable_queue_tls.fast =
+      (cur & 0xFF00FFFFU) | ((sm1 & 0xFFU) << 16U);
 }
 
 THETA_FORCE_INLINE void set_portable_cons_slot_m1(std::uint32_t sm1) noexcept {
-  g_portable_queue_tls.cons_slot_m1 = static_cast<std::uint8_t>(sm1);
+  const std::uint32_t cur = g_portable_queue_tls.fast;
+  g_portable_queue_tls.fast =
+      (cur & 0x00FFFFFFU) | ((sm1 & 0xFFU) << 24U);
 }
 
 [[gnu::cold]] std::uint16_t ensure_portable_thread_token_slow() noexcept;
 
 [[nodiscard]] THETA_FORCE_INLINE std::uint16_t
 current_portable_token() noexcept {
-  const std::uint16_t tok = g_portable_queue_tls.token;
+  const auto tok = static_cast<std::uint16_t>(g_portable_queue_tls.fast);
   if (tok != 0U) [[likely]] {
     return tok;
   }
@@ -499,12 +527,12 @@ struct PortableLaneCore {
   alignas(kHardwareDestructiveInterferenceSize)
       std::array<std::atomic<std::uint16_t>, 16> cons_cam{};
   std::uint8_t sc_cursor{0};
-  std::uint8_t sc_quantum{kPortableScQuantum};
+  alignas(4) std::uint32_t sc_quantum{kPortableScQuantum};
 
   alignas(kHardwareDestructiveInterferenceSize) ColdSpinLock cam_lock;
-  std::atomic<std::uint8_t> num_prod{0};
-  std::atomic<std::uint8_t> high_water_prod{1};
-  std::atomic<std::uint8_t> num_cons{0};
+  std::atomic<std::uint32_t> num_prod{0};
+  std::atomic<std::uint32_t> high_water_prod{1};
+  std::atomic<std::uint32_t> num_cons{0};
   std::atomic<std::uint32_t> overflow_ops{0};
   std::atomic<std::uint64_t> prod_full_exit_epoch{0};
   std::atomic<std::uint64_t> cons_full_exit_epoch{0};

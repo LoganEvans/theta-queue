@@ -66,6 +66,7 @@ inline constexpr bool kCanBeAtomic = kIsAlwaysLockFreeAtomic<std::atomic<T>>;
 [[nodiscard]] std::int32_t current_cpu_os_fallback() noexcept;
 bool asymmetric_membarrier_expedited() noexcept;
 bool asymmetric_membarrier_rseq_expedited() noexcept;
+bool asymmetric_membarrier_rseq_cpu(std::int32_t target_cpu) noexcept;
 
 // Cache-line-friendly TTAS spinlock used only on cold 1-in-N slab/lane
 // maintenance paths so `theta-queue` remains zero-external-dependency.
@@ -90,7 +91,7 @@ class THETA_QUEUE_CAPABILITY("mutex") ColdSpinLock {
   }
 
  private:
-  std::atomic<std::uint8_t> flag_{0};
+  std::atomic<std::uint32_t> flag_{0};
 };
 
 class THETA_QUEUE_SCOPED_LOCKABLE ColdSpinGuard {
@@ -492,8 +493,19 @@ class StripedParkLot {
 };
 
 inline constexpr std::uint8_t kMaxRseqPreferred = 15U;
-inline constexpr std::uint8_t kRseqScQuantum = 64U;
+inline constexpr std::uint32_t kRseqScQuantum = 64U;
 inline constexpr std::int32_t kMaxTrackedQueueCpus = 8192;
+
+[[nodiscard]] THETA_FORCE_INLINE constexpr std::uint32_t wrap_lane_index(
+    std::uint32_t idx, std::uint32_t hw) noexcept {
+  return idx < hw ? idx : 0U;
+}
+
+[[nodiscard]] THETA_FORCE_INLINE constexpr std::uint32_t step_lane_index(
+    std::uint32_t idx, std::uint32_t hw) noexcept {
+  ++idx;
+  return idx < hw ? idx : 0U;
+}
 
 enum class RseqPushResult : std::uint8_t {
   Pushed = 0,
@@ -577,8 +589,9 @@ struct alignas(256) LaneMeta {
   std::uint64_t* data_cons{nullptr};
   std::uint64_t mask_cons{0};
   std::uint8_t cons_exclusive{1};
-  std::uint8_t cons_steal_ready{0};
-  std::array<char, 128 - 34> pad_cons{};
+  std::array<char, 3> pad_cons_flags{};
+  std::uint32_t cons_steal_ready{0};
+  std::array<char, 128 - 40> pad_cons{};
 };
 static_assert(sizeof(LaneMeta) == 256);
 static_assert(offsetof(LaneMeta, tail) == 0);
@@ -591,7 +604,7 @@ static_assert(offsetof(LaneMeta, tail_cache) == 136);
 static_assert(offsetof(LaneMeta, data_cons) == 144);
 static_assert(offsetof(LaneMeta, mask_cons) == 152);
 static_assert(offsetof(LaneMeta, cons_exclusive) == 160);
-static_assert(offsetof(LaneMeta, cons_steal_ready) == 161);
+static_assert(offsetof(LaneMeta, cons_steal_ready) == 164);
 
 struct alignas(64) RichTurnLine {
   std::uint64_t turn{0};
@@ -608,19 +621,19 @@ struct RseqLaneCore {
 
   alignas(kHardwareDestructiveInterferenceSize)
       std::array<std::uint16_t, 16> prod_cam{};
-  std::uint8_t prod_biased{0};
+  std::uint32_t prod_biased{0};
 
   alignas(kHardwareDestructiveInterferenceSize)
       std::array<std::uint16_t, 16> cons_cam{};
-  std::uint8_t cons_biased{0};
+  std::uint32_t cons_biased{0};
   std::uint8_t sc_cursor{0};
-  std::uint8_t sc_quantum{kRseqScQuantum};
+  alignas(4) std::uint32_t sc_quantum{kRseqScQuantum};
 
   alignas(kHardwareDestructiveInterferenceSize) ColdSpinLock cam_lock;
-  std::atomic<std::uint8_t> num_prod{0};
-  std::atomic<std::uint8_t> high_water_prod{1};
-  std::atomic<std::uint8_t> num_cons{0};
-  std::atomic<std::uint8_t> high_water_cons{1};
+  std::atomic<std::uint32_t> num_prod{0};
+  std::atomic<std::uint32_t> high_water_prod{1};
+  std::atomic<std::uint32_t> num_cons{0};
+  std::atomic<std::uint32_t> high_water_cons{1};
   std::atomic<std::uint32_t> overflow_ops{0};
   std::uint32_t rich_lane_init_mask THETA_QUEUE_GUARDED_BY(cam_lock){0};
   std::uint64_t last_recycle_tail_sum THETA_QUEUE_GUARDED_BY(cam_lock){0};

@@ -13,13 +13,15 @@ namespace theta::portable::detail::queue {
 struct PortableQueueTestPeer {
   template <typename FastQueue>
   [[nodiscard]] static std::uint8_t num_prod(const FastQueue& q) noexcept {
-    return q.core_.num_prod.load(std::memory_order_acquire);
+    return static_cast<std::uint8_t>(
+        q.core_.num_prod.load(std::memory_order_acquire));
   }
 
   template <typename FastQueue>
   [[nodiscard]] static std::uint8_t high_water_prod(
       const FastQueue& q) noexcept {
-    return q.core_.high_water_prod.load(std::memory_order_acquire);
+    return static_cast<std::uint8_t>(
+        q.core_.high_water_prod.load(std::memory_order_acquire));
   }
 
   template <typename FastQueue>
@@ -79,12 +81,14 @@ struct QueueTestPeer {
   template <typename FastQueue>
   [[nodiscard]] static std::uint8_t rseq_prod_biased(
       const FastQueue& q) noexcept {
-    return __atomic_load_n(&q.core_.prod_biased, __ATOMIC_ACQUIRE);
+    return static_cast<std::uint8_t>(
+        __atomic_load_n(&q.core_.prod_biased, __ATOMIC_ACQUIRE));
   }
 
   template <typename FastQueue>
   [[nodiscard]] static std::uint8_t rseq_num_prod(const FastQueue& q) noexcept {
-    return q.core_.num_prod.load(std::memory_order_acquire);
+    return static_cast<std::uint8_t>(
+        q.core_.num_prod.load(std::memory_order_acquire));
   }
 
   template <typename FastQueue>

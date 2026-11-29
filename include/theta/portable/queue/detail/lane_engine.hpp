@@ -173,7 +173,7 @@ class PortableLaneEngine {
       core_.destroy();
     } else {
       if constexpr (!std::is_trivially_destructible_v<T>) {
-        const std::uint8_t hw =
+        const std::uint32_t hw =
             core_.high_water_prod.load(std::memory_order_relaxed);
         for (std::uint32_t i = 0; i < hw; ++i) {
           const std::uint64_t h =
@@ -456,10 +456,11 @@ class PortableLaneEngine {
   }
 
   THETA_FORCE_INLINE bool try_push_word_fast(std::uint64_t val) noexcept {
-    const PortableQueueTls tls = get_portable_tls_fast();
-    if (tls.token != 0U) [[likely]] {
-      const std::uint32_t sm1 = tls.prod_slot_m1;
-      if (core_.prod_cam[sm1 + 1U].load(std::memory_order_relaxed) == tls.token)
+    const std::uint32_t fast = g_portable_queue_tls.fast;
+    const auto tok = static_cast<std::uint16_t>(fast);
+    if (tok != 0U) [[likely]] {
+      const std::uint32_t sm1 = (fast >> 16U) & 0xFFU;
+      if (core_.prod_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok)
           [[likely]] {
         return try_push_word_on_lane(sm1, val);
       }
@@ -489,7 +490,7 @@ class PortableLaneEngine {
   }
 
   [[nodiscard]] THETA_FORCE_INLINE WordPopResult try_pop_word_sc() noexcept {
-    const std::uint8_t cur_idx = core_.sc_cursor;
+    const std::uint32_t cur_idx = core_.sc_cursor;
     PortableLaneMeta& m = core_.meta[cur_idx];
     const std::uint64_t h = m.head.load(std::memory_order_relaxed);
     if (core_.sc_quantum != 0U) [[likely]] {
@@ -497,6 +498,12 @@ class PortableLaneEngine {
       if (h == tc) {
         tc = m.tail.load(std::memory_order_acquire);
         if (h == tc) {
+          if (cur_idx == 0U &&
+              core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+              core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+              [[likely]] {
+            return {0U, false};
+          }
           return try_pop_word_sc_slow();
         }
         m.tail_cache.store(tc, std::memory_order_relaxed);
@@ -525,19 +532,19 @@ class PortableLaneEngine {
       }
     }
 
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    const std::uint8_t start =
-        quantum_expired ? static_cast<std::uint8_t>((core_.sc_cursor + 1U) % hw)
-                        : core_.sc_cursor;
-    for (std::uint8_t step = 0; step < hw; ++step) {
-      const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+    std::uint32_t idx =
+        quantum_expired ? step_lane_index(core_.sc_cursor, hw)
+                        : wrap_lane_index(core_.sc_cursor, hw);
+    for (std::uint32_t step = 0U; step < hw;
+         ++step, idx = step_lane_index(idx, hw)) {
       PortableLaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       const std::uint64_t t = m.tail.load(std::memory_order_acquire);
       if (h != t) {
         m.tail_cache.store(t, std::memory_order_relaxed);
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         core_.sc_quantum = kPortableScQuantum - 1U;
         const std::uint64_t val =
             m.data_cons[h & m.mask_cons].load(std::memory_order_relaxed);
@@ -559,10 +566,11 @@ class PortableLaneEngine {
 
   [[nodiscard]] THETA_FORCE_INLINE WordPopResult
   try_pop_word_mc_fast() noexcept {
-    const PortableQueueTls tls = get_portable_tls_fast();
-    if (tls.token != 0U) [[likely]] {
-      const std::uint32_t sm1 = tls.cons_slot_m1;
-      if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tls.token)
+    const std::uint32_t fast = g_portable_queue_tls.fast;
+    const auto tok = static_cast<std::uint16_t>(fast);
+    if (tok != 0U) [[likely]] {
+      const std::uint32_t sm1 = fast >> 24U;
+      if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok)
           [[likely]] {
         PortableLaneMeta& m = core_.meta[sm1];
         std::uint64_t h = m.head.load(std::memory_order_acquire);
@@ -664,10 +672,11 @@ class PortableLaneEngine {
   template <typename... Args>
   THETA_FORCE_INLINE bool try_emplace_rich_nothrow(Args&&... args) noexcept {
     RichSlotClaim claim{0U, -2};
-    const PortableQueueTls tls = get_portable_tls_fast();
-    if (tls.token != 0U) [[likely]] {
-      const std::uint32_t sm1 = tls.prod_slot_m1;
-      if (core_.prod_cam[sm1 + 1U].load(std::memory_order_relaxed) == tls.token)
+    const std::uint32_t fast = g_portable_queue_tls.fast;
+    const auto tok = static_cast<std::uint16_t>(fast);
+    if (tok != 0U) [[likely]] {
+      const std::uint32_t sm1 = (fast >> 16U) & 0xFFU;
+      if (core_.prod_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok)
           [[likely]] {
         claim = try_reserve_rich_on_lane(sm1);
       } else {
@@ -733,10 +742,11 @@ class PortableLaneEngine {
 
   [[nodiscard]] THETA_FORCE_INLINE RichSlotClaim
   try_claim_rich_mc_fast() noexcept {
-    const PortableQueueTls tls = get_portable_tls_fast();
-    if (tls.token != 0U) [[likely]] {
-      const std::uint32_t sm1 = tls.cons_slot_m1;
-      if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tls.token)
+    const std::uint32_t fast = g_portable_queue_tls.fast;
+    const auto tok = static_cast<std::uint16_t>(fast);
+    if (tok != 0U) [[likely]] {
+      const std::uint32_t sm1 = fast >> 24U;
+      if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok)
           [[likely]] {
         PortableLaneMeta& m = core_.meta[sm1];
         std::uint64_t h = m.head.load(std::memory_order_acquire);
@@ -785,7 +795,7 @@ class PortableLaneEngine {
 
   THETA_FORCE_INLINE std::optional<T> try_pop_rich_opt() noexcept {
     if constexpr (!kMultiConsumer) {
-      const std::uint8_t cur_idx = core_.sc_cursor;
+      const std::uint32_t cur_idx = core_.sc_cursor;
       PortableLaneMeta& m = core_.meta[cur_idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       if (core_.sc_quantum != 0U) [[likely]] {
@@ -795,6 +805,12 @@ class PortableLaneEngine {
           --core_.sc_quantum;
           m.head.store(h + 1U, std::memory_order_release);
           return std::optional<T>{finish_rich_pop(cur_idx, h)};
+        }
+        if (cur_idx == 0U &&
+            core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+            [[likely]] {
+          return std::nullopt;
         }
       }
       const RichSlotClaim claim = try_claim_rich_sc_slow();
@@ -822,7 +838,7 @@ class PortableLaneEngine {
   THETA_FORCE_INLINE bool try_pop_rich_into(T& dst) noexcept(
       std::is_nothrow_move_assignable_v<T>) {
     if constexpr (!kMultiConsumer) {
-      const std::uint8_t cur_idx = core_.sc_cursor;
+      const std::uint32_t cur_idx = core_.sc_cursor;
       PortableLaneMeta& m = core_.meta[cur_idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       if (core_.sc_quantum != 0U) [[likely]] {
@@ -833,6 +849,12 @@ class PortableLaneEngine {
           m.head.store(h + 1U, std::memory_order_release);
           finish_rich_pop_into(cur_idx, h, dst);
           return true;
+        }
+        if (cur_idx == 0U &&
+            core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+            [[likely]] {
+          return false;
         }
       }
       const RichSlotClaim claim = try_claim_rich_sc_slow();
@@ -869,19 +891,19 @@ class PortableLaneEngine {
         return {0U, -2};
       }
     }
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    const std::uint8_t start =
-        quantum_expired ? static_cast<std::uint8_t>((core_.sc_cursor + 1U) % hw)
-                        : core_.sc_cursor;
-    for (std::uint8_t step = 0; step < hw; ++step) {
-      const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+    std::uint32_t idx =
+        quantum_expired ? step_lane_index(core_.sc_cursor, hw)
+                        : wrap_lane_index(core_.sc_cursor, hw);
+    for (std::uint32_t step = 0U; step < hw;
+         ++step, idx = step_lane_index(idx, hw)) {
       PortableLaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       const std::size_t flat = rich_flat_index(idx, h);
       if (rich_.turn(flat).load(std::memory_order_acquire) ==
           (h * 2ULL) + 1ULL) {
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         core_.sc_quantum = kPortableScQuantum - 1U;
         m.head.store(h + 1U, std::memory_order_release);
         return {h, static_cast<std::int32_t>(idx)};
@@ -948,13 +970,14 @@ class PortableLaneEngine {
     if (max_count == 0U) {
       return 0U;
     }
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
+    std::uint32_t idx = wrap_lane_index(core_.sc_cursor, hw);
     std::size_t total = 0U;
     bool keep_going = true;
-    for (std::uint8_t step = 0; step < hw && keep_going && total < max_count;
-         ++step) {
-      const auto idx = static_cast<std::uint8_t>((core_.sc_cursor + step) % hw);
+    for (std::uint32_t step = 0U;
+         step < hw && keep_going && total < max_count;
+         ++step, idx = step_lane_index(idx, hw)) {
       PortableLaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       std::uint64_t t = m.tail_cache.load(std::memory_order_relaxed);
@@ -965,7 +988,7 @@ class PortableLaneEngine {
           continue;
         }
       }
-      core_.sc_cursor = idx;
+      core_.sc_cursor = static_cast<std::uint8_t>(idx);
       const auto avail = static_cast<std::size_t>(t - h);
       const std::size_t limit = std::min(max_count - total, avail);
       std::size_t consumed = 0U;
@@ -1004,13 +1027,14 @@ class PortableLaneEngine {
       return 0U;
     }
     const std::size_t cap = lane_cap_fast();
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
+    std::uint32_t idx = wrap_lane_index(core_.sc_cursor, hw);
     std::size_t total = 0U;
     bool keep_going = true;
-    for (std::uint8_t step = 0; step < hw && keep_going && total < max_count;
-         ++step) {
-      const auto idx = static_cast<std::uint8_t>((core_.sc_cursor + step) % hw);
+    for (std::uint32_t step = 0U;
+         step < hw && keep_going && total < max_count;
+         ++step, idx = step_lane_index(idx, hw)) {
       PortableLaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       const std::size_t max_lane = max_count - total;
@@ -1052,7 +1076,7 @@ class PortableLaneEngine {
         }
       }
       if (consumed > 0U) {
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         total += consumed;
       }
     }
