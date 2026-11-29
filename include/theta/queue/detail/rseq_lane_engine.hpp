@@ -177,7 +177,7 @@ class RseqLaneEngine {
       core_.destroy();
     } else if constexpr (kUseRichLanes) {
       if constexpr (!std::is_trivially_destructible_v<T>) {
-        const std::uint8_t hw =
+        const std::uint32_t hw =
             core_.high_water_prod.load(std::memory_order_relaxed);
         for (std::uint32_t i = 0; i < hw; ++i) {
           const std::uint64_t h = core_.meta[i].head;
@@ -521,7 +521,7 @@ class RseqLaneEngine {
 
   THETA_FORCE_INLINE std::optional<T> try_pop_rich_opt() noexcept {
     if constexpr (!kMultiConsumer) {
-      const std::uint8_t cur_idx = core_.sc_cursor;
+      const std::uint32_t cur_idx = core_.sc_cursor;
       LaneMeta& m = core_.meta[cur_idx];
       const std::uint64_t h = m.head;
       if (core_.sc_quantum != 0U) [[likely]] {
@@ -531,6 +531,12 @@ class RseqLaneEngine {
           --core_.sc_quantum;
           __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
           return std::optional<T>{finish_rich_pop(cur_idx, h)};
+        }
+        if (cur_idx == 0U &&
+            core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+            [[likely]] {
+          return std::nullopt;
         }
       }
       const RichSlotClaim claim = try_claim_rich_sc_slow();
@@ -559,7 +565,7 @@ class RseqLaneEngine {
   THETA_FORCE_INLINE bool try_pop_rich_into(T& dst) noexcept(
       std::is_nothrow_move_assignable_v<T>) {
     if constexpr (!kMultiConsumer) {
-      const std::uint8_t cur_idx = core_.sc_cursor;
+      const std::uint32_t cur_idx = core_.sc_cursor;
       LaneMeta& m = core_.meta[cur_idx];
       const std::uint64_t h = m.head;
       if (core_.sc_quantum != 0U) [[likely]] {
@@ -570,6 +576,12 @@ class RseqLaneEngine {
           __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
           finish_rich_pop_into(cur_idx, h, dst);
           return true;
+        }
+        if (cur_idx == 0U &&
+            core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+            [[likely]] {
+          return false;
         }
       }
       const RichSlotClaim claim = try_claim_rich_sc_slow();
@@ -604,26 +616,26 @@ class RseqLaneEngine {
   THETA_ALIGNED_NOINLINE RichSlotClaim try_claim_rich_sc_slow() noexcept {
     const bool quantum_expired = (core_.sc_quantum == 0U);
     const bool has_overflow =
-        (core_.overflow_ops.load(std::memory_order_relaxed) != 0U);
+        (core_.overflow_ops.load(std::memory_order_acquire) != 0U);
     if (quantum_expired && has_overflow) [[unlikely]] {
       if (!fallback_.empty()) {
         return {0U, -2};
       }
     }
 
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    const std::uint8_t start =
-        quantum_expired ? static_cast<std::uint8_t>((core_.sc_cursor + 1U) % hw)
-                        : core_.sc_cursor;
-    for (std::uint8_t step = 0; step < hw; ++step) {
-      const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+    std::uint32_t idx =
+        quantum_expired ? step_lane_index(core_.sc_cursor, hw)
+                        : wrap_lane_index(core_.sc_cursor, hw);
+    for (std::uint32_t step = 0U; step < hw;
+         ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head;
       const std::size_t flat = rich_flat_index(idx, h);
       if (__atomic_load_n(rich_.turn_ptr(flat), __ATOMIC_ACQUIRE) ==
           (h * 2ULL) + 1ULL) {
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         core_.sc_quantum = kRseqScQuantum - 1U;
         __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
         return {h, static_cast<std::int32_t>(idx)};
@@ -665,18 +677,17 @@ class RseqLaneEngine {
 
   THETA_FORCE_INLINE RichSlotClaim
   try_claim_rich_sc_After_fallback_miss() noexcept {
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    const std::uint8_t start =
-        static_cast<std::uint8_t>((core_.sc_cursor + 1U) % hw);
-    for (std::uint8_t step = 0; step < hw; ++step) {
-      const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+    std::uint32_t idx = step_lane_index(core_.sc_cursor, hw);
+    for (std::uint32_t step = 0U; step < hw;
+         ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head;
       const std::size_t flat = rich_flat_index(idx, h);
       if (__atomic_load_n(rich_.turn_ptr(flat), __ATOMIC_ACQUIRE) ==
           (h * 2ULL) + 1ULL) {
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         core_.sc_quantum = kRseqScQuantum - 1U;
         __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
         return {h, static_cast<std::int32_t>(idx)};
@@ -689,7 +700,7 @@ class RseqLaneEngine {
   THETA_ALIGNED_NOINLINE bool push_rich_overflow_fallback_slow(
       Args&&... args) noexcept {
     const std::uint32_t ov =
-        core_.overflow_ops.fetch_add(1U, std::memory_order_relaxed) + 1U;
+        core_.overflow_ops.fetch_add(1U, std::memory_order_release) + 1U;
     if ((ov & 4095U) == 0U) [[unlikely]] {
       core_.maybe_recycle_prod_cam();
     }
@@ -812,13 +823,19 @@ class RseqLaneEngine {
   // guaranteeing strict O(15 * 64) starvation freedom under infinite flood,
   // returning `WordPopResult` in 2 GPRs (`0` address-taken stack spills).
   [[nodiscard]] THETA_FORCE_INLINE WordPopResult try_pop_word_sc() noexcept {
-    const std::uint8_t cur_idx = core_.sc_cursor;
+    const std::uint32_t cur_idx = core_.sc_cursor;
     LaneMeta& m = core_.meta[cur_idx];
     const std::uint64_t h = m.head;
     if (core_.sc_quantum != 0U) [[likely]] {
       if (h == m.tail_cache) {
         const std::uint64_t tc = __atomic_load_n(&m.tail, __ATOMIC_ACQUIRE);
         if (h == tc) {
+          if (cur_idx == 0U &&
+              core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+              core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+              [[likely]] {
+            return {0U, false};
+          }
           return try_pop_word_sc_slow();
         }
         m.tail_cache = tc;
@@ -836,7 +853,7 @@ class RseqLaneEngine {
   try_pop_word_sc_slow() noexcept {
     const bool quantum_expired = (core_.sc_quantum == 0U);
     const bool has_overflow =
-        (core_.overflow_ops.load(std::memory_order_relaxed) != 0U);
+        (core_.overflow_ops.load(std::memory_order_acquire) != 0U);
     if (quantum_expired && has_overflow) [[unlikely]] {
       T fb_item;
       if (fallback_.try_pop(fb_item)) {
@@ -846,19 +863,19 @@ class RseqLaneEngine {
       }
     }
 
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    const std::uint8_t start =
-        quantum_expired ? static_cast<std::uint8_t>((core_.sc_cursor + 1U) % hw)
-                        : core_.sc_cursor;
-    for (std::uint8_t step = 0; step < hw; ++step) {
-      const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+    std::uint32_t idx =
+        quantum_expired ? step_lane_index(core_.sc_cursor, hw)
+                        : wrap_lane_index(core_.sc_cursor, hw);
+    for (std::uint32_t step = 0U; step < hw;
+         ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head;
       const std::uint64_t t = __atomic_load_n(&m.tail, __ATOMIC_ACQUIRE);
       if (h != t) {
         m.tail_cache = t;
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         core_.sc_quantum = kRseqScQuantum - 1U;
         const std::uint64_t val = m.data_cons[h & m.mask_cons];
         __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
@@ -883,13 +900,14 @@ class RseqLaneEngine {
     if (max_count == 0U) {
       return 0U;
     }
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
+    std::uint32_t idx = wrap_lane_index(core_.sc_cursor, hw);
     std::size_t total = 0U;
     bool keep_going = true;
-    for (std::uint8_t step = 0; step < hw && keep_going && total < max_count;
-         ++step) {
-      const auto idx = static_cast<std::uint8_t>((core_.sc_cursor + step) % hw);
+    for (std::uint32_t step = 0U;
+         step < hw && keep_going && total < max_count;
+         ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head;
       std::uint64_t t = m.tail_cache;
@@ -900,7 +918,7 @@ class RseqLaneEngine {
           continue;
         }
       }
-      core_.sc_cursor = idx;
+      core_.sc_cursor = static_cast<std::uint8_t>(idx);
       const auto avail = static_cast<std::size_t>(t - h);
       const std::size_t limit = std::min(max_count - total, avail);
       std::size_t consumed = 0U;
@@ -938,13 +956,14 @@ class RseqLaneEngine {
       return 0U;
     }
     const std::size_t cap = lane_cap_fast();
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
+    std::uint32_t idx = wrap_lane_index(core_.sc_cursor, hw);
     std::size_t total = 0U;
     bool keep_going = true;
-    for (std::uint8_t step = 0; step < hw && keep_going && total < max_count;
-         ++step) {
-      const auto idx = static_cast<std::uint8_t>((core_.sc_cursor + step) % hw);
+    for (std::uint32_t step = 0U;
+         step < hw && keep_going && total < max_count;
+         ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head;
       const std::size_t max_lane = max_count - total;
@@ -986,7 +1005,7 @@ class RseqLaneEngine {
         }
       }
       if (consumed > 0U) {
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         total += consumed;
       }
     }
@@ -1063,7 +1082,7 @@ class RseqLaneEngine {
   THETA_ALIGNED_NOINLINE bool push_overflow_fallback_slow(
       std::uint64_t val) noexcept {
     const std::uint32_t ov =
-        core_.overflow_ops.fetch_add(1U, std::memory_order_relaxed) + 1U;
+        core_.overflow_ops.fetch_add(1U, std::memory_order_release) + 1U;
     if ((ov & 4095U) == 0U) [[unlikely]] {
       core_.maybe_recycle_prod_cam();
     }

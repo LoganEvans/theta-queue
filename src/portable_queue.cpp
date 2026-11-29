@@ -14,6 +14,13 @@
 #include <theta/portable/queue/detail/ring_common.hpp>
 #include <thread>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#define THETA_PORTABLE_QUEUE_HAS_PTHREAD_KEY 1
+#else
+#define THETA_PORTABLE_QUEUE_HAS_PTHREAD_KEY 0
+#endif
+
 namespace theta::portable::detail::queue {
 
 #if THETA_OS_LINUX
@@ -31,31 +38,75 @@ constinit std::atomic<std::uint32_t> g_next_slot_hint{0U};
 alignas(kHardwareDestructiveInterferenceSize) constinit std::atomic<
     std::uint64_t> g_portable_thread_exits{1U};
 
+void release_portable_thread_slot(std::uint32_t slot_idx) noexcept {
+  g_portable_queue_tls.fast = 0U;
+  g_portable_queue_tls.slot_ptr = nullptr;
+  g_portable_queue_tls.flags |= kPortableTlsThreadExitedBit;
+  if (slot_idx < kMaxPortableThreads) {
+    PortableThreadSlot& slot = g_portable_threads[slot_idx];
+    const ColdSpinGuard guard(slot.lifecycle_lock);
+    slot.owner_busy.store(0U, std::memory_order_release);
+    slot.hazard_ptr.store(nullptr, std::memory_order_release);
+    slot.generation = (slot.generation % 63U) + 1U;
+    slot.token.store(0U, std::memory_order_release);
+    slot.in_use.store(0U, std::memory_order_release);
+    g_portable_thread_exits.fetch_add(1U, std::memory_order_release);
+  }
+}
+
+#if THETA_PORTABLE_QUEUE_HAS_PTHREAD_KEY
+pthread_key_t g_portable_exit_key{};
+constinit std::atomic<std::uint32_t> g_portable_exit_key_state{0U};
+constinit ColdSpinLock g_portable_exit_key_lock{};
+
+void on_portable_pthread_exit(void* arg) noexcept {
+  const auto packed = reinterpret_cast<std::uintptr_t>(arg);
+  if (packed > 0U) {
+    release_portable_thread_slot(static_cast<std::uint32_t>(packed - 1U));
+  }
+}
+
+THETA_FORCE_INLINE void register_thread_exit_cleanup(
+    std::uint32_t slot_idx) noexcept {
+  std::uint32_t st = g_portable_exit_key_state.load(std::memory_order_acquire);
+  if (st == 0U) [[unlikely]] {
+    const ColdSpinGuard guard(g_portable_exit_key_lock);
+    st = g_portable_exit_key_state.load(std::memory_order_relaxed);
+    if (st == 0U) {
+      const bool ok =
+          (::pthread_key_create(&g_portable_exit_key,
+                                &on_portable_pthread_exit) == 0);
+      st = ok ? 1U : 2U;
+      g_portable_exit_key_state.store(st, std::memory_order_release);
+    }
+  }
+  if (st == 1U) [[likely]] {
+    (void)::pthread_setspecific(
+        g_portable_exit_key,
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(slot_idx + 1U)));
+  }
+}
+#else
 struct PortableThreadExitCleaner {
   std::uint32_t slot_idx{0U};
   bool armed{false};
 
   ~PortableThreadExitCleaner() noexcept {
-    if (!armed) {
-      return;
+    if (armed) {
+      release_portable_thread_slot(slot_idx);
+      armed = false;
     }
-    g_portable_queue_tls.token = 0U;
-    g_portable_queue_tls.thread_exited = 1U;
-    if (slot_idx < kMaxPortableThreads) {
-      PortableThreadSlot& slot = g_portable_threads[slot_idx];
-      const ColdSpinGuard guard(slot.lifecycle_lock);
-      slot.owner_busy.store(0U, std::memory_order_release);
-      slot.hazard_ptr.store(nullptr, std::memory_order_release);
-      slot.generation = (slot.generation % 63U) + 1U;
-      slot.token.store(0U, std::memory_order_release);
-      slot.in_use.store(false, std::memory_order_release);
-      g_portable_thread_exits.fetch_add(1U, std::memory_order_release);
-    }
-    armed = false;
   }
 };
 
 thread_local PortableThreadExitCleaner g_portable_exit_cleaner{};
+
+THETA_FORCE_INLINE void register_thread_exit_cleanup(
+    std::uint32_t slot_idx) noexcept {
+  g_portable_exit_cleaner.slot_idx = slot_idx;
+  g_portable_exit_cleaner.armed = true;
+}
+#endif
 
 [[nodiscard]] THETA_FORCE_INLINE std::uint64_t mono_now_ns() noexcept {
   return static_cast<std::uint64_t>(
@@ -84,7 +135,7 @@ THETA_FORCE_INLINE void portable_park_adaptive_u32(
 
 // Race-free C++20 atomic CAM lookup across active slots `cam[1..count]`.
 [[nodiscard]] THETA_FORCE_INLINE std::uint32_t find_cam15_slot_atomic(
-    const std::array<std::atomic<std::uint16_t>, 16>& cam, std::uint8_t count,
+    const std::array<std::atomic<std::uint16_t>, 16>& cam, std::uint32_t count,
     std::uint16_t target) noexcept {
   THETA_SCALAR_LOOP
   for (std::uint32_t s = 1U; s <= count; ++s) {
@@ -102,12 +153,12 @@ THETA_FORCE_INLINE void portable_park_adaptive_u32(
   }
   const std::uint32_t idx = static_cast<std::uint32_t>(old_tok) & 511U;
   PortableThreadSlot& slot = g_portable_threads[idx];
-  if (slot.in_use.load(std::memory_order_acquire) &&
+  if (slot.in_use.load(std::memory_order_acquire) != 0U &&
       slot.token.load(std::memory_order_acquire) == old_tok) {
     return false;
   }
   const ColdSpinGuard guard(slot.lifecycle_lock);
-  return !slot.in_use.load(std::memory_order_relaxed) ||
+  return slot.in_use.load(std::memory_order_relaxed) == 0U ||
          slot.token.load(std::memory_order_relaxed) != old_tok;
 }
 
@@ -115,37 +166,43 @@ THETA_FORCE_INLINE void portable_park_adaptive_u32(
 
 [[gnu::noinline, gnu::aligned(64)]] std::uint16_t
 ensure_portable_thread_token_slow() noexcept {
-  if (g_portable_queue_tls.thread_exited != 0U) [[unlikely]] {
+  if ((g_portable_queue_tls.flags & kPortableTlsThreadExitedBit) != 0U)
+      [[unlikely]] {
     return 0U;
   }
-  if (g_portable_queue_tls.token != 0U) {
-    return g_portable_queue_tls.token;
+  const auto existing_tok =
+      static_cast<std::uint16_t>(g_portable_queue_tls.fast);
+  if (existing_tok != 0U) {
+    return existing_tok;
   }
-  if (g_portable_queue_tls.init_attempted != 0U) [[unlikely]] {
+  if ((g_portable_queue_tls.flags & kPortableTlsInitAttemptedBit) != 0U)
+      [[unlikely]] {
     return 0U;
   }
-  g_portable_queue_tls.init_attempted = 1U;
+  g_portable_queue_tls.flags |= kPortableTlsInitAttemptedBit;
   const std::uint32_t start =
-      g_next_slot_hint.fetch_add(1U, std::memory_order_relaxed);
+       g_next_slot_hint.fetch_add(1U, std::memory_order_relaxed);
   THETA_SCALAR_LOOP
   for (std::uint32_t step = 0U; step < kMaxPortableThreads; ++step) {
     const std::uint32_t idx = (start + step) & (kMaxPortableThreads - 1U);
     PortableThreadSlot& slot = g_portable_threads[idx];
-    if (slot.in_use.load(std::memory_order_relaxed)) {
+    if (slot.in_use.load(std::memory_order_relaxed) != 0U) {
       continue;
     }
     const ColdSpinGuard guard(slot.lifecycle_lock);
-    if (slot.in_use.load(std::memory_order_relaxed)) {
+    if (slot.in_use.load(std::memory_order_relaxed) != 0U) {
       continue;
     }
+    slot.owner_busy.store(0U, std::memory_order_relaxed);
     slot.generation = (slot.generation % 63U) + 1U;
     const std::uint32_t tok = (slot.generation << 9U) | idx;
     slot.token.store(tok, std::memory_order_release);
-    slot.in_use.store(true, std::memory_order_release);
-    g_portable_queue_tls.token = static_cast<std::uint16_t>(tok);
-    g_portable_queue_tls.steal_cursor = static_cast<std::uint8_t>(idx & 15U);
-    g_portable_exit_cleaner.slot_idx = idx;
-    g_portable_exit_cleaner.armed = true;
+    slot.in_use.store(1U, std::memory_order_release);
+    g_portable_queue_tls.slot_ptr = &slot;
+    g_portable_queue_tls.fast =
+        pack_portable_tls_fast(static_cast<std::uint16_t>(tok), 0U, 0U);
+    g_portable_queue_tls.steal_cursor = idx & 15U;
+    register_thread_exit_cleanup(idx);
     return static_cast<std::uint16_t>(tok);
   }
   return 0U;
@@ -389,7 +446,7 @@ PortableStripedParkLotBase::destroy_state_slow(
 }
 
 [[gnu::noinline, gnu::aligned(64)]] void PortableLaneCore::init(
-    std::size_t cap) {
+    std::size_t cap, bool multi_consumer) {
   lane_cap = cap;
   const std::size_t total = kMaxPortableLanes * cap;
   lane_buf = aligned_alloc_uninit<std::atomic<std::uint64_t>>(total);
@@ -410,11 +467,16 @@ PortableStripedParkLotBase::destroy_state_slow(
     meta[i].mask_prod = m;
     meta[i].data_cons = lane_buf + (i * cap);
     meta[i].mask_cons = m;
+    meta[i].cons_exclusive.store(multi_consumer ? 1U : 0U,
+                                 std::memory_order_relaxed);
+    meta[i].cons_steal_ready.store(multi_consumer ? 0U : 1U,
+                                   std::memory_order_relaxed);
   }
 }
 
 [[gnu::noinline, gnu::aligned(64)]] void PortableLaneCore::init_rich_turns(
-    std::size_t cap, std::atomic<std::uint64_t>* base_turn_ptr) noexcept {
+    std::size_t cap, bool multi_consumer,
+    std::atomic<std::uint64_t>* base_turn_ptr) noexcept {
   lane_cap = cap;
   lane_buf = nullptr;
   rich_turn_base = base_turn_ptr;
@@ -440,6 +502,10 @@ PortableStripedParkLotBase::destroy_state_slow(
     meta[i].mask_prod = m;
     meta[i].data_cons = lt;
     meta[i].mask_cons = m;
+    meta[i].cons_exclusive.store(multi_consumer ? 1U : 0U,
+                                 std::memory_order_relaxed);
+    meta[i].cons_steal_ready.store(multi_consumer ? 0U : 1U,
+                                   std::memory_order_relaxed);
   }
 }
 
@@ -453,7 +519,7 @@ PortableStripedParkLotBase::destroy_state_slow(
 [[gnu::noinline, gnu::aligned(64)]] std::size_t PortableLaneCore::approx_size()
     const noexcept {
   std::size_t total = 0U;
-  const std::uint8_t hw = high_water_prod.load(std::memory_order_acquire);
+  const std::uint32_t hw = high_water_prod.load(std::memory_order_acquire);
   THETA_SCALAR_LOOP
   for (std::size_t i = 0; i < hw; ++i) {
     const std::uint64_t h = meta[i].head.load(std::memory_order_acquire);
@@ -472,7 +538,7 @@ PortableLaneCore::resolve_or_assign_prod_slot_slow() noexcept {
   if (tok == 0U) [[unlikely]] {
     return -1;
   }
-  const std::uint8_t n_fast = num_prod.load(std::memory_order_acquire);
+  const std::uint32_t n_fast = num_prod.load(std::memory_order_acquire);
   const std::uint32_t existing = find_cam15_slot_atomic(prod_cam, n_fast, tok);
   if (existing != 0U) {
     set_portable_prod_slot_m1(existing - 1U);
@@ -487,9 +553,9 @@ PortableLaneCore::resolve_or_assign_prod_slot_slow() noexcept {
   const ColdSpinGuard guard(cam_lock);
   const std::uint64_t exit_ep =
       g_portable_thread_exits.load(std::memory_order_acquire);
-  const std::uint8_t n = num_prod.load(std::memory_order_relaxed);
+  const std::uint32_t n = num_prod.load(std::memory_order_relaxed);
   THETA_SCALAR_LOOP
-  for (std::uint8_t s = 1; s <= n; ++s) {
+  for (std::uint32_t s = 1U; s <= n; ++s) {
     if (prod_cam[s].load(std::memory_order_relaxed) == tok) {
       set_portable_prod_slot_m1(s - 1U);
       return static_cast<int>(s - 1U);
@@ -497,7 +563,7 @@ PortableLaneCore::resolve_or_assign_prod_slot_slow() noexcept {
   }
   // Reclaim any lane whose prior owner thread has permanently exited!
   THETA_SCALAR_LOOP
-  for (std::uint8_t s = 1; s <= n; ++s) {
+  for (std::uint32_t s = 1U; s <= n; ++s) {
     if (is_token_permanently_exited(
             prod_cam[s].load(std::memory_order_relaxed))) {
       prod_cam[s].store(tok, std::memory_order_release);
@@ -509,8 +575,8 @@ PortableLaneCore::resolve_or_assign_prod_slot_slow() noexcept {
     prod_full_exit_epoch.store(exit_ep, std::memory_order_release);
     return -1;
   }
-  const std::uint8_t s = n + 1U;
-  const std::uint8_t idx = s - 1U;
+  const std::uint32_t s = n + 1U;
+  const std::uint32_t idx = s - 1U;
   const std::uint32_t bit = std::uint32_t{1} << idx;
   if (rich_turn_base != nullptr && (rich_lane_init_mask & bit) == 0U) {
     constexpr std::size_t kAtomsPerTurnLine =
@@ -540,7 +606,7 @@ PortableLaneCore::resolve_or_assign_cons_slot_slow() noexcept {
   if (tok == 0U) [[unlikely]] {
     return -1;
   }
-  const std::uint8_t n_fast = num_cons.load(std::memory_order_acquire);
+  const std::uint32_t n_fast = num_cons.load(std::memory_order_acquire);
   const std::uint32_t existing = find_cam15_slot_atomic(cons_cam, n_fast, tok);
   if (existing != 0U) {
     set_portable_cons_slot_m1(existing - 1U);
@@ -555,29 +621,34 @@ PortableLaneCore::resolve_or_assign_cons_slot_slow() noexcept {
   const ColdSpinGuard guard(cam_lock);
   const std::uint64_t exit_ep =
       g_portable_thread_exits.load(std::memory_order_acquire);
-  const std::uint8_t n = num_cons.load(std::memory_order_relaxed);
+  const std::uint32_t n = num_cons.load(std::memory_order_relaxed);
   THETA_SCALAR_LOOP
-  for (std::uint8_t s = 1; s <= n; ++s) {
+  for (std::uint32_t s = 1U; s <= n; ++s) {
     if (cons_cam[s].load(std::memory_order_relaxed) == tok) {
       set_portable_cons_slot_m1(s - 1U);
       return static_cast<int>(s - 1U);
     }
   }
   THETA_SCALAR_LOOP
-  for (std::uint8_t s = 1; s <= n; ++s) {
+  for (std::uint32_t s = 1U; s <= n; ++s) {
     if (is_token_permanently_exited(
             cons_cam[s].load(std::memory_order_relaxed))) {
+      const std::uint32_t idx = s - 1U;
+      if (meta[idx].cons_exclusive.load(std::memory_order_relaxed) == 0U) {
+        meta[idx].cons_steal_ready.store(1U, std::memory_order_release);
+      }
       cons_cam[s].store(tok, std::memory_order_release);
-      set_portable_cons_slot_m1(s - 1U);
-      return static_cast<int>(s - 1U);
+      set_portable_cons_slot_m1(idx);
+      g_portable_queue_tls.steal_cursor = idx + 1U;
+      return static_cast<int>(idx);
     }
   }
   if (n >= kMaxPortableLanes) {
     cons_full_exit_epoch.store(exit_ep, std::memory_order_release);
     return -1;
   }
-  const std::uint8_t s = n + 1U;
-  const std::uint8_t idx = s - 1U;
+  const std::uint32_t s = n + 1U;
+  const std::uint32_t idx = s - 1U;
   const std::uint32_t bit = std::uint32_t{1} << idx;
   if (rich_turn_base != nullptr && (rich_lane_init_mask & bit) == 0U) {
     constexpr std::size_t kAtomsPerTurnLine =
@@ -595,20 +666,78 @@ PortableLaneCore::resolve_or_assign_cons_slot_slow() noexcept {
   cons_cam[s].store(tok, std::memory_order_release);
   num_cons.store(s, std::memory_order_release);
   set_portable_cons_slot_m1(idx);
+  g_portable_queue_tls.steal_cursor = idx + 1U;
   return static_cast<int>(idx);
 }
 
+namespace {
+
+[[nodiscard]] THETA_FORCE_INLINE bool retire_exclusive_cons_lane_locked(
+    PortableLaneMeta& m, std::uint16_t owner_tok) noexcept {
+  if (m.cons_steal_ready.load(std::memory_order_relaxed) != 0U) {
+    return true;
+  }
+  m.cons_exclusive.store(0U, std::memory_order_seq_cst);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  bool quiescent = (owner_tok == 0U);
+  if (!quiescent) {
+    PortableThreadSlot& owner_slot =
+        g_portable_threads[static_cast<std::uint32_t>(owner_tok) & 511U];
+    if (owner_slot.in_use.load(std::memory_order_acquire) == 0U ||
+        owner_slot.token.load(std::memory_order_acquire) != owner_tok ||
+        owner_slot.owner_busy.load(std::memory_order_acquire) == 0U) {
+      quiescent = true;
+    } else {
+      THETA_DISABLE_UNROLL
+      for (int sp = 0; sp < 64; ++sp) {
+        PortableBackend::stlf_micro_pause();
+        if (owner_slot.owner_busy.load(std::memory_order_acquire) == 0U ||
+            owner_slot.in_use.load(std::memory_order_acquire) == 0U ||
+            owner_slot.token.load(std::memory_order_acquire) != owner_tok) {
+          quiescent = true;
+          break;
+        }
+      }
+    }
+  }
+  if (quiescent) {
+    m.cons_steal_ready.store(1U, std::memory_order_release);
+  }
+  return quiescent;
+}
+
+}  // namespace
+
 [[gnu::noinline, gnu::aligned(64)]] WordStealResult
 PortableLaneCore::try_steal_lane_word_slow() noexcept {
-  const std::uint8_t hw = high_water_prod.load(std::memory_order_acquire);
-  const std::uint8_t start = g_portable_queue_tls.steal_cursor;
+  const std::uint16_t self_tok = get_portable_token_fast();
+  const std::uint32_t hw = high_water_prod.load(std::memory_order_acquire);
+  std::uint32_t idx = wrap_lane_index(g_portable_queue_tls.steal_cursor, hw);
   THETA_SCALAR_LOOP
-  for (std::uint8_t step = 0; step < hw; ++step) {
-    const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+  for (std::uint32_t step = 0U; step < hw;
+       ++step, idx = step_lane_index(idx, hw)) {
     PortableLaneMeta& m = meta[idx];
     std::uint64_t h = m.head.load(std::memory_order_acquire);
+    std::uint64_t t = m.tail.load(std::memory_order_acquire);
+    if (h >= t) {
+      continue;
+    }
+    if (m.cons_steal_ready.load(std::memory_order_acquire) == 0U) {
+      if (self_tok != 0U &&
+          m.cons_exclusive.load(std::memory_order_acquire) != 0U &&
+          cons_cam[idx + 1U].load(std::memory_order_acquire) == self_tok) {
+        set_portable_cons_slot_m1(idx);
+        return {0U, -1};
+      }
+      const ColdSpinGuard guard(cam_lock);
+      if (!retire_exclusive_cons_lane_locked(
+              m, cons_cam[idx + 1U].load(std::memory_order_acquire))) {
+        continue;
+      }
+    }
+    h = m.head.load(std::memory_order_acquire);
     for (;;) {
-      const std::uint64_t t = m.tail.load(std::memory_order_acquire);
+      t = m.tail.load(std::memory_order_acquire);
       if (h >= t) {
         break;
       }
@@ -628,13 +757,34 @@ PortableLaneCore::try_steal_lane_word_slow() noexcept {
 PortableLaneCore::try_steal_rich_slot_slow() noexcept {
   constexpr std::size_t kAtomsPerTurnLine =
       64U / sizeof(std::atomic<std::uint64_t>);
-  const std::uint8_t hw = high_water_prod.load(std::memory_order_acquire);
-  const std::uint8_t start = g_portable_queue_tls.steal_cursor;
+  const std::uint16_t self_tok = get_portable_token_fast();
+  const std::uint32_t hw = high_water_prod.load(std::memory_order_acquire);
+  std::uint32_t idx = wrap_lane_index(g_portable_queue_tls.steal_cursor, hw);
   THETA_SCALAR_LOOP
-  for (std::uint8_t step = 0; step < hw; ++step) {
-    const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+  for (std::uint32_t step = 0U; step < hw;
+       ++step, idx = step_lane_index(idx, hw)) {
     PortableLaneMeta& m = meta[idx];
     std::uint64_t h = m.head.load(std::memory_order_acquire);
+    const std::size_t off0 =
+        static_cast<std::size_t>(h & m.mask_cons) * kAtomsPerTurnLine;
+    if (m.data_cons[off0].load(std::memory_order_acquire) !=
+        (h * 2ULL) + 1ULL) {
+      continue;
+    }
+    if (m.cons_steal_ready.load(std::memory_order_acquire) == 0U) {
+      if (self_tok != 0U &&
+          m.cons_exclusive.load(std::memory_order_acquire) != 0U &&
+          cons_cam[idx + 1U].load(std::memory_order_acquire) == self_tok) {
+        set_portable_cons_slot_m1(idx);
+        return {0U, -4};
+      }
+      const ColdSpinGuard guard(cam_lock);
+      if (!retire_exclusive_cons_lane_locked(
+              m, cons_cam[idx + 1U].load(std::memory_order_acquire))) {
+        continue;
+      }
+    }
+    h = m.head.load(std::memory_order_acquire);
     for (;;) {
       const std::size_t off =
           static_cast<std::size_t>(h & m.mask_cons) * kAtomsPerTurnLine;

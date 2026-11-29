@@ -161,10 +161,10 @@ class PortableLaneEngine {
     const std::size_t cap = resolve_lane_cap(opts);
     core_.lane_cap = cap;
     if constexpr (kWord8Trivial) {
-      core_.init(cap);
+      core_.init(cap, kMultiConsumer);
     } else {
       rich_.init(kMaxPortableLanes * cap);
-      core_.init_rich_turns(cap, rich_.base_turn_ptr());
+      core_.init_rich_turns(cap, kMultiConsumer, rich_.base_turn_ptr());
     }
   }
 
@@ -173,7 +173,7 @@ class PortableLaneEngine {
       core_.destroy();
     } else {
       if constexpr (!std::is_trivially_destructible_v<T>) {
-        const std::uint8_t hw =
+        const std::uint32_t hw =
             core_.high_water_prod.load(std::memory_order_relaxed);
         for (std::uint32_t i = 0; i < hw; ++i) {
           const std::uint64_t h =
@@ -456,10 +456,11 @@ class PortableLaneEngine {
   }
 
   THETA_FORCE_INLINE bool try_push_word_fast(std::uint64_t val) noexcept {
-    const PortableQueueTls tls = get_portable_tls_fast();
-    if (tls.token != 0U) [[likely]] {
-      const std::uint32_t sm1 = tls.prod_slot_m1;
-      if (core_.prod_cam[sm1 + 1U].load(std::memory_order_relaxed) == tls.token)
+    const std::uint32_t fast = g_portable_queue_tls.fast;
+    const auto tok = static_cast<std::uint16_t>(fast);
+    if (tok != 0U) [[likely]] {
+      const std::uint32_t sm1 = (fast >> 16U) & 0xFFU;
+      if (core_.prod_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok)
           [[likely]] {
         return try_push_word_on_lane(sm1, val);
       }
@@ -489,7 +490,7 @@ class PortableLaneEngine {
   }
 
   [[nodiscard]] THETA_FORCE_INLINE WordPopResult try_pop_word_sc() noexcept {
-    const std::uint8_t cur_idx = core_.sc_cursor;
+    const std::uint32_t cur_idx = core_.sc_cursor;
     PortableLaneMeta& m = core_.meta[cur_idx];
     const std::uint64_t h = m.head.load(std::memory_order_relaxed);
     if (core_.sc_quantum != 0U) [[likely]] {
@@ -497,6 +498,12 @@ class PortableLaneEngine {
       if (h == tc) {
         tc = m.tail.load(std::memory_order_acquire);
         if (h == tc) {
+          if (cur_idx == 0U &&
+              core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+              core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+              [[likely]] {
+            return {0U, false};
+          }
           return try_pop_word_sc_slow();
         }
         m.tail_cache.store(tc, std::memory_order_relaxed);
@@ -525,19 +532,19 @@ class PortableLaneEngine {
       }
     }
 
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    const std::uint8_t start =
-        quantum_expired ? static_cast<std::uint8_t>((core_.sc_cursor + 1U) % hw)
-                        : core_.sc_cursor;
-    for (std::uint8_t step = 0; step < hw; ++step) {
-      const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+    std::uint32_t idx =
+        quantum_expired ? step_lane_index(core_.sc_cursor, hw)
+                        : wrap_lane_index(core_.sc_cursor, hw);
+    for (std::uint32_t step = 0U; step < hw;
+         ++step, idx = step_lane_index(idx, hw)) {
       PortableLaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       const std::uint64_t t = m.tail.load(std::memory_order_acquire);
       if (h != t) {
         m.tail_cache.store(t, std::memory_order_relaxed);
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         core_.sc_quantum = kPortableScQuantum - 1U;
         const std::uint64_t val =
             m.data_cons[h & m.mask_cons].load(std::memory_order_relaxed);
@@ -558,18 +565,20 @@ class PortableLaneEngine {
   }
 
   [[nodiscard]] THETA_FORCE_INLINE WordPopResult
-  try_pop_word_mc_fast() noexcept {
-    const PortableQueueTls tls = get_portable_tls_fast();
-    if (tls.token != 0U) [[likely]] {
-      const std::uint32_t sm1 = tls.cons_slot_m1;
-      if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tls.token)
+  try_pop_word_mc_on_lane(std::uint32_t sm1) noexcept {
+    PortableLaneMeta& m = core_.meta[sm1];
+    if (m.cons_exclusive.load(std::memory_order_relaxed) != 0U) [[likely]] {
+      PortableThreadSlot* const slot = g_portable_queue_tls.slot_ptr;
+      if (slot != nullptr &&
+          PortableBackend::try_enter_exclusive_cons_lane(slot,
+                                                         m.cons_exclusive))
           [[likely]] {
-        PortableLaneMeta& m = core_.meta[sm1];
-        std::uint64_t h = m.head.load(std::memory_order_acquire);
-        std::uint64_t tc = m.tail_cache.load(std::memory_order_acquire);
-        if (h >= tc) {
+        const std::uint64_t h = m.head.load(std::memory_order_relaxed);
+        std::uint64_t tc = m.tail_cache.load(std::memory_order_relaxed);
+        if (h == tc) {
           tc = m.tail.load(std::memory_order_acquire);
-          if (h >= tc) {
+          if (h == tc) {
+            PortableBackend::exit_exclusive_cons_lane(slot);
             if (sm1 == 0U &&
                 core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
                 core_.overflow_ops.load(std::memory_order_acquire) == 0U)
@@ -578,16 +587,53 @@ class PortableLaneEngine {
             }
             return try_pop_word_mc_steal_slow();
           }
-          m.tail_cache.store(tc, std::memory_order_release);
+          m.tail_cache.store(tc, std::memory_order_relaxed);
         }
         const std::uint64_t val =
             m.data_cons[h & m.mask_cons].load(std::memory_order_relaxed);
-        if (m.head.compare_exchange_weak(h, h + 1U, std::memory_order_acq_rel,
-                                         std::memory_order_acquire))
+        m.head.store(h + 1U, std::memory_order_release);
+        PortableBackend::exit_exclusive_cons_lane(slot);
+        prod_park_.notify_if_waiters();
+        return {val, true};
+      }
+    }
+    if (m.cons_steal_ready.load(std::memory_order_acquire) == 0U) [[unlikely]] {
+      return try_pop_word_mc_steal_slow();
+    }
+    std::uint64_t h = m.head.load(std::memory_order_acquire);
+    std::uint64_t tc = m.tail_cache.load(std::memory_order_acquire);
+    if (h >= tc) {
+      tc = m.tail.load(std::memory_order_acquire);
+      if (h >= tc) {
+        if (sm1 == 0U &&
+            core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core_.overflow_ops.load(std::memory_order_acquire) == 0U)
             [[likely]] {
-          prod_park_.notify_if_waiters();
-          return {val, true};
+          return {0U, false};
         }
+        return try_pop_word_mc_steal_slow();
+      }
+      m.tail_cache.store(tc, std::memory_order_release);
+    }
+    const std::uint64_t val =
+        m.data_cons[h & m.mask_cons].load(std::memory_order_relaxed);
+    if (m.head.compare_exchange_weak(h, h + 1U, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) [[likely]] {
+      prod_park_.notify_if_waiters();
+      return {val, true};
+    }
+    return try_pop_word_mc_steal_slow();
+  }
+
+  [[nodiscard]] THETA_FORCE_INLINE WordPopResult
+  try_pop_word_mc_fast() noexcept {
+    const std::uint32_t fast = g_portable_queue_tls.fast;
+    const auto tok = static_cast<std::uint16_t>(fast);
+    if (tok != 0U) [[likely]] {
+      const std::uint32_t sm1 = fast >> 24U;
+      if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok)
+          [[likely]] {
+        return try_pop_word_mc_on_lane(sm1);
       }
     }
     return try_pop_word_mc_miss_or_steal_slow();
@@ -597,41 +643,58 @@ class PortableLaneEngine {
   try_pop_word_mc_miss_or_steal_slow() noexcept {
     const int resolved = core_.resolve_or_assign_cons_slot_slow();
     if (resolved >= 0) {
-      PortableLaneMeta& m = core_.meta[static_cast<std::uint32_t>(resolved)];
-      std::uint64_t h = m.head.load(std::memory_order_acquire);
-      for (;;) {
-        const std::uint64_t t = m.tail.load(std::memory_order_acquire);
-        if (h >= t) {
-          break;
-        }
-        m.tail_cache.store(t, std::memory_order_release);
-        const std::uint64_t val =
-            m.data_cons[h & m.mask_cons].load(std::memory_order_relaxed);
-        if (m.head.compare_exchange_weak(h, h + 1U, std::memory_order_acq_rel,
-                                         std::memory_order_acquire)) {
-          prod_park_.notify_if_waiters();
-          return {val, true};
-        }
-      }
+      return try_pop_word_mc_on_lane(static_cast<std::uint32_t>(resolved));
     }
     return try_pop_word_mc_steal_slow();
   }
 
   [[nodiscard]] THETA_ALIGNED_NOINLINE WordPopResult
   try_pop_word_mc_steal_slow() noexcept {
-    if (core_.overflow_ops.load(std::memory_order_acquire) != 0U) [[unlikely]] {
-      T fb_item;
-      if (fallback_.try_pop(fb_item)) {
+    for (;;) {
+      if (core_.overflow_ops.load(std::memory_order_acquire) != 0U)
+          [[unlikely]] {
+        T fb_item;
+        if (fallback_.try_pop(fb_item)) {
+          prod_park_.notify_if_waiters();
+          return {pack_word(fb_item), true};
+        }
+      }
+      const WordStealResult st = core_.try_steal_lane_word_slow();
+      if (st.status > 0) {
         prod_park_.notify_if_waiters();
-        return {pack_word(fb_item), true};
+        return {st.val, true};
+      }
+      if (st.status == 0) {
+        return {0U, false};
+      }
+      const std::uint32_t fast = g_portable_queue_tls.fast;
+      const auto tok = static_cast<std::uint16_t>(fast);
+      if (tok != 0U) {
+        const std::uint32_t sm1 = fast >> 24U;
+        if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok) {
+          PortableLaneMeta& m = core_.meta[sm1];
+          if (m.cons_exclusive.load(std::memory_order_relaxed) != 0U) {
+            PortableThreadSlot* const slot = g_portable_queue_tls.slot_ptr;
+            if (slot != nullptr &&
+                PortableBackend::try_enter_exclusive_cons_lane(
+                    slot, m.cons_exclusive)) {
+              const std::uint64_t h = m.head.load(std::memory_order_relaxed);
+              const std::uint64_t t = m.tail.load(std::memory_order_acquire);
+              if (h != t) {
+                m.tail_cache.store(t, std::memory_order_relaxed);
+                const std::uint64_t val = m.data_cons[h & m.mask_cons].load(
+                    std::memory_order_relaxed);
+                m.head.store(h + 1U, std::memory_order_release);
+                PortableBackend::exit_exclusive_cons_lane(slot);
+                prod_park_.notify_if_waiters();
+                return {val, true};
+              }
+              PortableBackend::exit_exclusive_cons_lane(slot);
+            }
+          }
+        }
       }
     }
-    const WordStealResult st = core_.try_steal_lane_word_slow();
-    if (st.status > 0) {
-      prod_park_.notify_if_waiters();
-      return {st.val, true};
-    }
-    return {0U, false};
   }
 
   // ==========================================================================
@@ -664,10 +727,11 @@ class PortableLaneEngine {
   template <typename... Args>
   THETA_FORCE_INLINE bool try_emplace_rich_nothrow(Args&&... args) noexcept {
     RichSlotClaim claim{0U, -2};
-    const PortableQueueTls tls = get_portable_tls_fast();
-    if (tls.token != 0U) [[likely]] {
-      const std::uint32_t sm1 = tls.prod_slot_m1;
-      if (core_.prod_cam[sm1 + 1U].load(std::memory_order_relaxed) == tls.token)
+    const std::uint32_t fast = g_portable_queue_tls.fast;
+    const auto tok = static_cast<std::uint16_t>(fast);
+    if (tok != 0U) [[likely]] {
+      const std::uint32_t sm1 = (fast >> 16U) & 0xFFU;
+      if (core_.prod_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok)
           [[likely]] {
         claim = try_reserve_rich_on_lane(sm1);
       } else {
@@ -732,17 +796,19 @@ class PortableLaneEngine {
   }
 
   [[nodiscard]] THETA_FORCE_INLINE RichSlotClaim
-  try_claim_rich_mc_fast() noexcept {
-    const PortableQueueTls tls = get_portable_tls_fast();
-    if (tls.token != 0U) [[likely]] {
-      const std::uint32_t sm1 = tls.cons_slot_m1;
-      if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tls.token)
+  try_claim_rich_mc_on_lane(std::uint32_t sm1) noexcept {
+    PortableLaneMeta& m = core_.meta[sm1];
+    if (m.cons_exclusive.load(std::memory_order_relaxed) != 0U) [[likely]] {
+      PortableThreadSlot* const slot = g_portable_queue_tls.slot_ptr;
+      if (slot != nullptr &&
+          PortableBackend::try_enter_exclusive_cons_lane(slot,
+                                                         m.cons_exclusive))
           [[likely]] {
-        PortableLaneMeta& m = core_.meta[sm1];
-        std::uint64_t h = m.head.load(std::memory_order_acquire);
+        const std::uint64_t h = m.head.load(std::memory_order_relaxed);
         const std::size_t flat = rich_flat_index(sm1, h);
         if (rich_.turn(flat).load(std::memory_order_acquire) !=
             (h * 2ULL) + 1ULL) {
+          PortableBackend::exit_exclusive_cons_lane(slot);
           if (sm1 == 0U &&
               core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
               core_.overflow_ops.load(std::memory_order_acquire) == 0U)
@@ -751,11 +817,40 @@ class PortableLaneEngine {
           }
           return {0U, -3};
         }
-        if (m.head.compare_exchange_weak(h, h + 1U, std::memory_order_acq_rel,
-                                         std::memory_order_acquire))
-            [[likely]] {
-          return {h, static_cast<std::int32_t>(sm1)};
-        }
+        m.head.store(h + 1U, std::memory_order_release);
+        PortableBackend::exit_exclusive_cons_lane(slot);
+        return {h, static_cast<std::int32_t>(sm1)};
+      }
+    }
+    if (m.cons_steal_ready.load(std::memory_order_acquire) == 0U) [[unlikely]] {
+      return {0U, -3};
+    }
+    std::uint64_t h = m.head.load(std::memory_order_acquire);
+    const std::size_t flat = rich_flat_index(sm1, h);
+    if (rich_.turn(flat).load(std::memory_order_acquire) != (h * 2ULL) + 1ULL) {
+      if (sm1 == 0U &&
+          core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+          core_.overflow_ops.load(std::memory_order_acquire) == 0U) [[likely]] {
+        return {0U, -1};
+      }
+      return {0U, -3};
+    }
+    if (m.head.compare_exchange_weak(h, h + 1U, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) [[likely]] {
+      return {h, static_cast<std::int32_t>(sm1)};
+    }
+    return {0U, -3};
+  }
+
+  [[nodiscard]] THETA_FORCE_INLINE RichSlotClaim
+  try_claim_rich_mc_fast() noexcept {
+    const std::uint32_t fast = g_portable_queue_tls.fast;
+    const auto tok = static_cast<std::uint16_t>(fast);
+    if (tok != 0U) [[likely]] {
+      const std::uint32_t sm1 = fast >> 24U;
+      if (core_.cons_cam[sm1 + 1U].load(std::memory_order_relaxed) == tok)
+          [[likely]] {
+        return try_claim_rich_mc_on_lane(sm1);
       }
     }
     return try_claim_rich_mc_miss_slow();
@@ -765,27 +860,14 @@ class PortableLaneEngine {
   try_claim_rich_mc_miss_slow() noexcept {
     const int resolved = core_.resolve_or_assign_cons_slot_slow();
     if (resolved >= 0) {
-      const auto sm1 = static_cast<std::uint32_t>(resolved);
-      PortableLaneMeta& m = core_.meta[sm1];
-      std::uint64_t h = m.head.load(std::memory_order_acquire);
-      for (;;) {
-        const std::size_t flat = rich_flat_index(sm1, h);
-        if (rich_.turn(flat).load(std::memory_order_acquire) !=
-            (h * 2ULL) + 1ULL) {
-          break;
-        }
-        if (m.head.compare_exchange_weak(h, h + 1U, std::memory_order_acq_rel,
-                                         std::memory_order_acquire)) {
-          return {h, static_cast<std::int32_t>(sm1)};
-        }
-      }
+      return try_claim_rich_mc_on_lane(static_cast<std::uint32_t>(resolved));
     }
     return {0U, -3};
   }
 
   THETA_FORCE_INLINE std::optional<T> try_pop_rich_opt() noexcept {
     if constexpr (!kMultiConsumer) {
-      const std::uint8_t cur_idx = core_.sc_cursor;
+      const std::uint32_t cur_idx = core_.sc_cursor;
       PortableLaneMeta& m = core_.meta[cur_idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       if (core_.sc_quantum != 0U) [[likely]] {
@@ -795,6 +877,12 @@ class PortableLaneEngine {
           --core_.sc_quantum;
           m.head.store(h + 1U, std::memory_order_release);
           return std::optional<T>{finish_rich_pop(cur_idx, h)};
+        }
+        if (cur_idx == 0U &&
+            core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+            [[likely]] {
+          return std::nullopt;
         }
       }
       const RichSlotClaim claim = try_claim_rich_sc_slow();
@@ -822,7 +910,7 @@ class PortableLaneEngine {
   THETA_FORCE_INLINE bool try_pop_rich_into(T& dst) noexcept(
       std::is_nothrow_move_assignable_v<T>) {
     if constexpr (!kMultiConsumer) {
-      const std::uint8_t cur_idx = core_.sc_cursor;
+      const std::uint32_t cur_idx = core_.sc_cursor;
       PortableLaneMeta& m = core_.meta[cur_idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       if (core_.sc_quantum != 0U) [[likely]] {
@@ -833,6 +921,12 @@ class PortableLaneEngine {
           m.head.store(h + 1U, std::memory_order_release);
           finish_rich_pop_into(cur_idx, h, dst);
           return true;
+        }
+        if (cur_idx == 0U &&
+            core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
+            core_.overflow_ops.load(std::memory_order_acquire) == 0U)
+            [[likely]] {
+          return false;
         }
       }
       const RichSlotClaim claim = try_claim_rich_sc_slow();
@@ -869,19 +963,19 @@ class PortableLaneEngine {
         return {0U, -2};
       }
     }
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    const std::uint8_t start =
-        quantum_expired ? static_cast<std::uint8_t>((core_.sc_cursor + 1U) % hw)
-                        : core_.sc_cursor;
-    for (std::uint8_t step = 0; step < hw; ++step) {
-      const auto idx = static_cast<std::uint8_t>((start + step) % hw);
+    std::uint32_t idx =
+        quantum_expired ? step_lane_index(core_.sc_cursor, hw)
+                        : wrap_lane_index(core_.sc_cursor, hw);
+    for (std::uint32_t step = 0U; step < hw;
+         ++step, idx = step_lane_index(idx, hw)) {
       PortableLaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       const std::size_t flat = rich_flat_index(idx, h);
       if (rich_.turn(flat).load(std::memory_order_acquire) ==
           (h * 2ULL) + 1ULL) {
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         core_.sc_quantum = kPortableScQuantum - 1U;
         m.head.store(h + 1U, std::memory_order_release);
         return {h, static_cast<std::int32_t>(idx)};
@@ -912,34 +1006,56 @@ class PortableLaneEngine {
 
   THETA_ALIGNED_NOINLINE std::optional<T>
   try_pop_rich_mc_steal_opt_slow() noexcept {
-    if (core_.overflow_ops.load(std::memory_order_acquire) != 0U) [[unlikely]] {
-      if (auto fb = fallback_.try_pop(); fb.has_value()) {
-        prod_park_.notify_if_waiters();
-        return fb;
+    for (;;) {
+      if (core_.overflow_ops.load(std::memory_order_acquire) != 0U)
+          [[unlikely]] {
+        if (auto fb = fallback_.try_pop(); fb.has_value()) {
+          prod_park_.notify_if_waiters();
+          return fb;
+        }
+      }
+      const RichSlotClaim st = core_.try_steal_rich_slot_slow();
+      if (st.lane >= 0) {
+        return std::optional<T>{
+            finish_rich_pop(static_cast<std::uint32_t>(st.lane), st.ticket)};
+      }
+      if (st.lane == -1) {
+        return std::nullopt;
+      }
+      const RichSlotClaim own = try_claim_rich_mc_fast();
+      if (own.lane >= 0) {
+        return std::optional<T>{
+            finish_rich_pop(static_cast<std::uint32_t>(own.lane), own.ticket)};
       }
     }
-    const RichSlotClaim st = core_.try_steal_rich_slot_slow();
-    if (st.lane >= 0) {
-      return std::optional<T>{
-          finish_rich_pop(static_cast<std::uint32_t>(st.lane), st.ticket)};
-    }
-    return std::nullopt;
   }
 
   THETA_ALIGNED_NOINLINE bool try_pop_rich_mc_steal_into_slow(T& dst) noexcept(
       std::is_nothrow_move_assignable_v<T>) {
-    if (core_.overflow_ops.load(std::memory_order_acquire) != 0U) [[unlikely]] {
-      if (fallback_.try_pop(dst)) {
-        prod_park_.notify_if_waiters();
+    for (;;) {
+      if (core_.overflow_ops.load(std::memory_order_acquire) != 0U)
+          [[unlikely]] {
+        if (fallback_.try_pop(dst)) {
+          prod_park_.notify_if_waiters();
+          return true;
+        }
+      }
+      const RichSlotClaim st = core_.try_steal_rich_slot_slow();
+      if (st.lane >= 0) {
+        finish_rich_pop_into(static_cast<std::uint32_t>(st.lane), st.ticket,
+                             dst);
+        return true;
+      }
+      if (st.lane == -1) {
+        return false;
+      }
+      const RichSlotClaim own = try_claim_rich_mc_fast();
+      if (own.lane >= 0) {
+        finish_rich_pop_into(static_cast<std::uint32_t>(own.lane), own.ticket,
+                             dst);
         return true;
       }
     }
-    const RichSlotClaim st = core_.try_steal_rich_slot_slow();
-    if (st.lane >= 0) {
-      finish_rich_pop_into(static_cast<std::uint32_t>(st.lane), st.ticket, dst);
-      return true;
-    }
-    return false;
   }
 
   template <typename Func>
@@ -948,13 +1064,14 @@ class PortableLaneEngine {
     if (max_count == 0U) {
       return 0U;
     }
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
+    std::uint32_t idx = wrap_lane_index(core_.sc_cursor, hw);
     std::size_t total = 0U;
     bool keep_going = true;
-    for (std::uint8_t step = 0; step < hw && keep_going && total < max_count;
-         ++step) {
-      const auto idx = static_cast<std::uint8_t>((core_.sc_cursor + step) % hw);
+    for (std::uint32_t step = 0U;
+         step < hw && keep_going && total < max_count;
+         ++step, idx = step_lane_index(idx, hw)) {
       PortableLaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       std::uint64_t t = m.tail_cache.load(std::memory_order_relaxed);
@@ -965,7 +1082,7 @@ class PortableLaneEngine {
           continue;
         }
       }
-      core_.sc_cursor = idx;
+      core_.sc_cursor = static_cast<std::uint8_t>(idx);
       const auto avail = static_cast<std::size_t>(t - h);
       const std::size_t limit = std::min(max_count - total, avail);
       std::size_t consumed = 0U;
@@ -1004,13 +1121,14 @@ class PortableLaneEngine {
       return 0U;
     }
     const std::size_t cap = lane_cap_fast();
-    const std::uint8_t hw =
+    const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
+    std::uint32_t idx = wrap_lane_index(core_.sc_cursor, hw);
     std::size_t total = 0U;
     bool keep_going = true;
-    for (std::uint8_t step = 0; step < hw && keep_going && total < max_count;
-         ++step) {
-      const auto idx = static_cast<std::uint8_t>((core_.sc_cursor + step) % hw);
+    for (std::uint32_t step = 0U;
+         step < hw && keep_going && total < max_count;
+         ++step, idx = step_lane_index(idx, hw)) {
       PortableLaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head.load(std::memory_order_relaxed);
       const std::size_t max_lane = max_count - total;
@@ -1052,7 +1170,7 @@ class PortableLaneEngine {
         }
       }
       if (consumed > 0U) {
-        core_.sc_cursor = idx;
+        core_.sc_cursor = static_cast<std::uint8_t>(idx);
         total += consumed;
       }
     }
@@ -1094,6 +1212,9 @@ class PortableLaneEngine {
           }
         }
         claim = core_.try_steal_rich_slot_slow();
+        if (claim.lane == -4) {
+          continue;
+        }
         if (claim.lane < 0) {
           break;
         }
