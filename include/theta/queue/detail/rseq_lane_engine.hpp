@@ -625,9 +625,8 @@ class RseqLaneEngine {
 
     const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    std::uint32_t idx =
-        quantum_expired ? step_lane_index(core_.sc_cursor, hw)
-                        : wrap_lane_index(core_.sc_cursor, hw);
+    std::uint32_t idx = quantum_expired ? step_lane_index(core_.sc_cursor, hw)
+                                        : wrap_lane_index(core_.sc_cursor, hw);
     for (std::uint32_t step = 0U; step < hw;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
@@ -865,9 +864,8 @@ class RseqLaneEngine {
 
     const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
-    std::uint32_t idx =
-        quantum_expired ? step_lane_index(core_.sc_cursor, hw)
-                        : wrap_lane_index(core_.sc_cursor, hw);
+    std::uint32_t idx = quantum_expired ? step_lane_index(core_.sc_cursor, hw)
+                                        : wrap_lane_index(core_.sc_cursor, hw);
     for (std::uint32_t step = 0U; step < hw;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
@@ -905,8 +903,7 @@ class RseqLaneEngine {
     std::uint32_t idx = wrap_lane_index(core_.sc_cursor, hw);
     std::size_t total = 0U;
     bool keep_going = true;
-    for (std::uint32_t step = 0U;
-         step < hw && keep_going && total < max_count;
+    for (std::uint32_t step = 0U; step < hw && keep_going && total < max_count;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head;
@@ -961,8 +958,7 @@ class RseqLaneEngine {
     std::uint32_t idx = wrap_lane_index(core_.sc_cursor, hw);
     std::size_t total = 0U;
     bool keep_going = true;
-    for (std::uint32_t step = 0U;
-         step < hw && keep_going && total < max_count;
+    for (std::uint32_t step = 0U; step < hw && keep_going && total < max_count;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
       const std::uint64_t h = m.head;

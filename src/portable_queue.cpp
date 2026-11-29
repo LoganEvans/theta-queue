@@ -72,9 +72,8 @@ THETA_FORCE_INLINE void register_thread_exit_cleanup(
     const ColdSpinGuard guard(g_portable_exit_key_lock);
     st = g_portable_exit_key_state.load(std::memory_order_relaxed);
     if (st == 0U) {
-      const bool ok =
-          (::pthread_key_create(&g_portable_exit_key,
-                                &on_portable_pthread_exit) == 0);
+      const bool ok = (::pthread_key_create(&g_portable_exit_key,
+                                            &on_portable_pthread_exit) == 0);
       st = ok ? 1U : 2U;
       g_portable_exit_key_state.store(st, std::memory_order_release);
     }
@@ -180,7 +179,7 @@ ensure_portable_thread_token_slow() noexcept {
   }
   g_portable_queue_tls.flags |= kPortableTlsInitAttemptedBit;
   const std::uint32_t start =
-       g_next_slot_hint.fetch_add(1U, std::memory_order_relaxed);
+      g_next_slot_hint.fetch_add(1U, std::memory_order_relaxed);
   THETA_SCALAR_LOOP
   for (std::uint32_t step = 0U; step < kMaxPortableThreads; ++step) {
     const std::uint32_t idx = (start + step) & (kMaxPortableThreads - 1U);

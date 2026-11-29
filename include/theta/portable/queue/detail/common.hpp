@@ -42,7 +42,7 @@ using ::theta::queue::detail::remap_slot_index;
 using ::theta::queue::detail::RichSlotClaim;
 using ::theta::queue::detail::RichTurnLine;
 using ::theta::queue::detail::step_lane_index;
-using ::theta::queue::detail:: WordPopResult;
+using ::theta::queue::detail::WordPopResult;
 using ::theta::queue::detail::WordStealResult;
 using ::theta::queue::detail::wrap_lane_index;
 
@@ -74,7 +74,8 @@ struct alignas(64) PortableThreadSlot {
 };
 
 // Packed 16-byte TLS block:
-// - `fast` (`[0..15] = token`, `[16..23] = prod_slot_m1`, `[24..31] = cons_slot_m1`):
+// - `fast` (`[0..15] = token`, `[16..23] = prod_slot_m1`, `[24..31] =
+// cons_slot_m1`):
 //   always written as a full 32-bit `uint32_t` (`0` partial-STLF, `0` `0x66`
 //   LCP prefixes) and loaded in a single `%fs:` read with natural `[0..255]`
 //   range proofs on slot indices and zero overlap with mutable `steal_cursor`.
@@ -97,9 +98,9 @@ inline constexpr std::uint32_t kPortableTlsThreadExitedBit = 2U;
 extern thread_local PortableQueueTls g_portable_queue_tls;
 #endif
 
-[[nodiscard]] THETA_FORCE_INLINE constexpr std::uint32_t
-pack_portable_tls_fast(std::uint16_t tok, std::uint32_t prod_sm1,
-                       std::uint32_t cons_sm1) noexcept {
+[[nodiscard]] THETA_FORCE_INLINE constexpr std::uint32_t pack_portable_tls_fast(
+    std::uint16_t tok, std::uint32_t prod_sm1,
+    std::uint32_t cons_sm1) noexcept {
   return static_cast<std::uint32_t>(tok) | ((prod_sm1 & 0xFFU) << 16U) |
          ((cons_sm1 & 0xFFU) << 24U);
 }
@@ -121,14 +122,12 @@ get_portable_cons_slot_m1() noexcept {
 
 THETA_FORCE_INLINE void set_portable_prod_slot_m1(std::uint32_t sm1) noexcept {
   const std::uint32_t cur = g_portable_queue_tls.fast;
-  g_portable_queue_tls.fast =
-      (cur & 0xFF00FFFFU) | ((sm1 & 0xFFU) << 16U);
+  g_portable_queue_tls.fast = (cur & 0xFF00FFFFU) | ((sm1 & 0xFFU) << 16U);
 }
 
 THETA_FORCE_INLINE void set_portable_cons_slot_m1(std::uint32_t sm1) noexcept {
   const std::uint32_t cur = g_portable_queue_tls.fast;
-  g_portable_queue_tls.fast =
-      (cur & 0x00FFFFFFU) | ((sm1 & 0xFFU) << 24U);
+  g_portable_queue_tls.fast = (cur & 0x00FFFFFFU) | ((sm1 & 0xFFU) << 24U);
 }
 
 [[gnu::cold]] std::uint16_t ensure_portable_thread_token_slow() noexcept;
