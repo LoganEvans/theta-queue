@@ -16,9 +16,11 @@ endif()
 theta_enable_strict_warnings()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-  add_compile_options(
-    $<$<CONFIG:Release,RelWithDebInfo>:-O3> -march=armv8.2-a+lse+rcpc
-    -ffunction-sections -fdata-sections)
+  add_compile_options($<$<CONFIG:Release,RelWithDebInfo>:-O3>
+                      -ffunction-sections -fdata-sections)
+  if(NOT CMAKE_CXX_FLAGS MATCHES "-march=|-mcpu=")
+    add_compile_options(-march=armv8.2-a+lse+rcpc)
+  endif()
   if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     add_compile_options(-fomit-frame-pointer -fno-stack-protector)
   endif()
@@ -51,7 +53,7 @@ theta_add_header_check()
 
 find_package(Threads REQUIRED)
 
-add_library(theta-queue STATIC src/queue.cpp src/portable_queue.cpp)
+add_library(theta-queue STATIC src/queue.cpp)
 add_library(theta::theta-queue ALIAS theta-queue)
 add_library(theta::queue ALIAS theta-queue)
 set_target_properties(theta-queue PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -74,6 +76,8 @@ elseif(EXISTS
     REALPATH)
   target_include_directories(theta-queue
                              PUBLIC $<BUILD_INTERFACE:${_theta_utils_inc}>)
+  install(FILES "${_theta_utils_inc}/theta/arch.hpp"
+          DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/theta")
 endif()
 
 add_library(spsc-queue INTERFACE)
@@ -141,18 +145,34 @@ if(BUILD_BENCHMARK
     target_compile_definitions(queue_benchmark
                                PRIVATE THETA_QUEUE_HAS_THETA_MUTEX=1)
   elseif(EXISTS "${THETA_MUTEX_ROOT}/src/mutex.cpp" AND absl_FOUND)
-    add_library(
-      theta_mutex_sibling STATIC
-      "${THETA_MUTEX_ROOT}/src/topology.cpp"
-      "${THETA_MUTEX_ROOT}/src/mutex.cpp"
-      "${THETA_MUTEX_ROOT}/src/condition_variable.cpp")
-    target_include_directories(theta_mutex_sibling
-                               PUBLIC "${THETA_MUTEX_ROOT}/include")
-    target_link_libraries(theta_mutex_sibling PUBLIC absl::base
-                                                     Threads::Threads)
-    target_link_libraries(queue_benchmark PRIVATE theta_mutex_sibling)
-    target_compile_definitions(queue_benchmark
-                               PRIVATE THETA_QUEUE_HAS_THETA_MUTEX=1)
+    include(CheckCXXSourceCompiles)
+    unset(_theta_mutex_sibling_ok CACHE)
+    set(CMAKE_REQUIRED_INCLUDES "${THETA_MUTEX_ROOT}/include")
+    set(CMAKE_REQUIRED_LIBRARIES absl::base Threads::Threads)
+    set(CMAKE_REQUIRED_FLAGS "-std=c++23")
+    set(CMAKE_REQUIRED_QUIET ON)
+    check_cxx_source_compiles(
+      "#include <theta/mutex.hpp>\nint main() { return 0; }"
+      _theta_mutex_sibling_ok)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    unset(CMAKE_REQUIRED_FLAGS)
+    unset(CMAKE_REQUIRED_QUIET)
+    if(_theta_mutex_sibling_ok)
+      add_library(
+        theta_mutex_sibling STATIC
+        "${THETA_MUTEX_ROOT}/src/topology.cpp"
+        "${THETA_MUTEX_ROOT}/src/mutex.cpp"
+        "${THETA_MUTEX_ROOT}/src/condition_variable.cpp")
+      target_include_directories(theta_mutex_sibling SYSTEM
+                                 PUBLIC "${THETA_MUTEX_ROOT}/include")
+      target_compile_options(theta_mutex_sibling PRIVATE -w)
+      target_link_libraries(theta_mutex_sibling PUBLIC absl::base
+                                                       Threads::Threads)
+      target_link_libraries(queue_benchmark PRIVATE theta_mutex_sibling)
+      target_compile_definitions(queue_benchmark
+                                 PRIVATE THETA_QUEUE_HAS_THETA_MUTEX=1)
+    endif()
   endif()
 
   if(ATOMIC_QUEUE_INCLUDE_DIR)

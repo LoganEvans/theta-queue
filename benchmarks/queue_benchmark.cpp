@@ -21,7 +21,6 @@
 #include <optional>
 #include <span>
 #include <theta/arch.hpp>
-#include <theta/portable/queue.hpp>
 #include <theta/queue.hpp>
 #include <thread>
 #include <utility>
@@ -191,7 +190,7 @@ struct ThetaSPSCStaticAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  SPSCQueue<int*, kBenchQueueCapacity * 2> queue{};
+  SPSCQueue<int*, kBenchQueueCapacity> queue{};
 };
 
 struct ThetaMPSCAdaptor {
@@ -254,7 +253,7 @@ struct PortableSPSCStaticAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  portable::SPSCQueue<int*, kBenchQueueCapacity * 2> queue{};
+  arch::portable::SPSCQueue<int*, kBenchQueueCapacity> queue{};
 };
 
 struct PortableMPMCStaticAdaptor {
@@ -263,7 +262,7 @@ struct PortableMPMCStaticAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  portable::MPMCQueue<int*, kBenchQueueCapacity> queue{};
+  arch::portable::MPMCQueue<int*, kBenchQueueCapacity> queue{};
 };
 
 struct PortableMPSCAdaptor {
@@ -272,7 +271,7 @@ struct PortableMPSCAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  portable::MPSCQueue<int*> queue{
+  arch::portable::MPSCQueue<int*> queue{
       QueueOpts{}.set_max_size(kBenchQueueCapacity)};
 };
 
@@ -282,7 +281,7 @@ struct PortableFastMPSCAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  portable::FastMPSCQueue<int*, kBenchQueueCapacity> queue{};
+  arch::portable::FastMPSCQueue<int*, kBenchQueueCapacity> queue{};
 };
 
 struct PortableFastMPMCAdaptor {
@@ -291,7 +290,7 @@ struct PortableFastMPMCAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  portable::FastMPMCQueue<int*, kBenchQueueCapacity> queue{};
+  arch::portable::FastMPMCQueue<int*, kBenchQueueCapacity> queue{};
 };
 
 struct PortableUSPSCAdaptor {
@@ -300,7 +299,7 @@ struct PortableUSPSCAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  portable::USPSCQueue<int*, 9> queue{};
+  arch::portable::USPSCQueue<int*, 9> queue{};
 };
 
 struct PortableUMPSCAdaptor {
@@ -309,7 +308,7 @@ struct PortableUMPSCAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  portable::UMPSCQueue<int*, 9> queue{};
+  arch::portable::UMPSCQueue<int*, 9> queue{};
 };
 
 struct PortableUMPMCAdaptor {
@@ -318,7 +317,7 @@ struct PortableUMPMCAdaptor {
   void push(int* v) { queue.push(v); }
   int* pop() { return queue.pop(); }
 
-  portable::UMPMCQueue<int*, 9> queue{};
+  arch::portable::UMPMCQueue<int*, 9> queue{};
 };
 
 #if defined(THETA_QUEUE_HAS_ATOMIC_QUEUE)
@@ -1130,7 +1129,7 @@ struct ThetaSPSCGenericAdaptor {
   bool try_push(T&& v) { return queue.try_push(std::move(v)); }
   bool try_pop(T& out) { return queue.try_pop(out); }
 
-  SPSCQueue<T, kBenchQueueCapacity * 2> queue{};
+  SPSCQueue<T, kBenchQueueCapacity> queue{};
 };
 
 template <typename T>

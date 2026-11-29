@@ -1,10 +1,11 @@
-// FILENAME: include/theta/queue/detail/rseq_lane_engine.hpp
+// FILENAME: include/theta/queue/detail/lane_engine.hpp
 // Copyright (c) 2023-2026 Logan Evans
 // SPDX-License-Identifier: MIT
 
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <climits>
 #include <concepts>
@@ -27,8 +28,7 @@ struct EmptyRichLanePool {};
 // Per-lane storage for `> 8B` or non-trivial/move-only payloads
 // (`!kWord8Trivial`):
 // - Fuses `{uint64_t turn, RawSlotStorage<T>}` into a single 64B cache line
-//   when `sizeof(T) <= 56 && alignof(T) <= 32` (e.g. `MoveOnly32`), so turn
-//   acquisition pulls `T` into L1D in a single coherence transfer.
+//   when `sizeof(T) <= 56 && alignof(T) <= 32` (`MoveOnly32`, `std::string`).
 // - Separates 64B-strided `RichTurnLine[]` and `RawSlotStorage<T>[]` for larger
 //   or `>= 64B`-aligned payloads (`Payload64`, `Payload256`, `AlignedSimd64`).
 template <typename T, bool kFuse = (sizeof(T) <= 56U && alignof(T) <= 32U)>
@@ -44,8 +44,13 @@ class RichLanePool<T, true> {
   static_assert(offsetof(FusedRichSlot, turn) == 0);
 
  public:
+  static constexpr std::size_t kAllocElemBytes = sizeof(FusedRichSlot);
+
   void init(std::size_t total_slots) {
     slots_ = aligned_alloc_uninit<FusedRichSlot>(total_slots);
+    for (std::size_t i = 0; i < total_slots; ++i) {
+      std::construct_at(&slots_[i].turn, std::uint64_t{0});
+    }
   }
 
   void destroy() noexcept {
@@ -57,9 +62,9 @@ class RichLanePool<T, true> {
     return &slots_[0].turn;
   }
 
-  [[nodiscard]] THETA_FORCE_INLINE std::uint64_t* turn_ptr(
+  [[nodiscard]] THETA_FORCE_INLINE std::atomic_ref<std::uint64_t> turn(
       std::size_t flat) noexcept {
-    return &slots_[flat].turn;
+    return std::atomic_ref<std::uint64_t>(slots_[flat].turn);
   }
 
   [[nodiscard]] THETA_FORCE_INLINE RawSlotStorage<T>& storage(
@@ -74,9 +79,15 @@ class RichLanePool<T, true> {
 template <typename T>
 class RichLanePool<T, false> {
  public:
+  static constexpr std::size_t kAllocElemBytes =
+      std::max(sizeof(RichTurnLine), sizeof(RawSlotStorage<T>));
+
   void init(std::size_t total_slots) {
     turns_ = aligned_alloc_uninit<RichTurnLine>(total_slots);
     vals_ = aligned_alloc_uninit<RawSlotStorage<T>>(total_slots);
+    for (std::size_t i = 0; i < total_slots; ++i) {
+      std::construct_at(&turns_[i].turn, std::uint64_t{0});
+    }
   }
 
   void destroy() noexcept {
@@ -90,9 +101,9 @@ class RichLanePool<T, false> {
     return &turns_[0].turn;
   }
 
-  [[nodiscard]] THETA_FORCE_INLINE std::uint64_t* turn_ptr(
+  [[nodiscard]] THETA_FORCE_INLINE std::atomic_ref<std::uint64_t> turn(
       std::size_t flat) noexcept {
-    return &turns_[flat].turn;
+    return std::atomic_ref<std::uint64_t>(turns_[flat].turn);
   }
 
   [[nodiscard]] THETA_FORCE_INLINE RawSlotStorage<T>& storage(
@@ -106,40 +117,60 @@ class RichLanePool<T, false> {
 };
 
 // ============================================================================
-// Hint-First Linux `rseq` + 15-Slot GPR-SWAR CPU CAM Multi-Lane Queue Engine
-// (`QueueOrder::PerProducer` backend for `FastMPSCQueue` & `FastMPMCQueue`).
+// Unified Multi-Lane Queue Engine (`QueueOrder::PerProducer` for both
+// `theta::arch::linux_rseq` and `theta::arch::portable`):
 //
-// - Word Mode (`<= 8B` trivially copyable/destructible): single-instruction
-//   inline register store/load inside `rseq` with by-value register returns
-//   (`0` address-taken stack spills).
-// - Rich Mode (`> 8B`, move-only, or non-trivial payloads): `rseq` reserves
-//   only `(lane, ticket)` against a 64B-strided turn word; `T` construction,
-//   move-extraction, destruction, and turn release execute 100% outside `rseq`.
-// - Overflow & Migration (`> 15` CPUs): Extra CPUs push to `fallback_`
-//   (`StrictFIFO` ring); cold CAM slot resolution/assignment, `MEMBARRIER_RSEQ`
-//   recycling, and work-stealing state transitions live in `src/queue.cpp`.
+// - Capacity & Sizing Contract:
+//   * `capacity()` / `per_lane_capacity()` returns the per-producer FIFO lane
+//     capacity `N` (a single producer is guaranteed `N` non-blocking pushes
+//     before full backpressure).
+//   * `max_capacity()` returns the total multi-lane capacity (`16 * N` across
+//     15 SPSC lanes + 1 `StrictFIFO` overflow fallback ring, or `N` when lanes
+//     are disabled), so `0 <= size() <= max_capacity()` always holds.
+//   * `try_push(val, &num_items)` / `try_emplace(&num_items, ...)` reports
+//     `1 <= *num_items <= max_capacity()` on push success, and
+//     `max(capacity(), size()) <= *num_items <= max_capacity()` when full.
 // ============================================================================
-template <QueueElement T, std::size_t kStaticBufferSize, bool kMultiConsumer,
-          typename FallbackQueue>
-class RseqLaneEngine {
+template <typename Policy, QueueElement T, std::size_t kStaticBufferSize,
+          bool kMultiConsumer, typename FallbackQueue>
+class LaneEngine {
+  static_assert(kStaticBufferSize == 0 ||
+                    std::has_single_bit(kStaticBufferSize),
+                "kStaticBufferSize must be 0 (dynamic) or a power of 2 >= 1");
+
   friend struct QueueTestPeer;
+  using Backend = typename Policy::Backend;
+  using ParkLot = typename Policy::AsymmetricPark;
+  using LaneCore = typename Policy::LaneCore;
+
   static constexpr bool kWord8Trivial = std::is_trivially_copyable_v<T> &&
                                         std::is_trivially_destructible_v<T> &&
                                         (sizeof(T) <= 8U) && (alignof(T) <= 8U);
-  static constexpr bool kUseWordLanes =
-      ArchBackend::kHasRseqLanes && kWord8Trivial;
-  static constexpr bool kUseRichLanes =
-      ArchBackend::kHasRseqLanes && !kWord8Trivial;
-  static constexpr bool kUseAnyRseqLanes = ArchBackend::kHasRseqLanes;
-  static constexpr bool kUseRseqLanes = kUseAnyRseqLanes;
+  static constexpr bool kUseLanes = Backend::kHasLanes;
+  static constexpr bool kUseWordLanes = kUseLanes && kWord8Trivial;
+  static constexpr bool kUseRichLanes = kUseLanes && !kWord8Trivial;
+  static constexpr bool kUseRseqLanes =
+      Policy::kLinuxFutex && Backend::kHasLanes;
+  static constexpr std::size_t kSlotAllocBytes =
+      kWord8Trivial ? sizeof(std::uint64_t) : RichLanePool<T>::kAllocElemBytes;
 
-  static constexpr std::size_t resolve_lane_cap(
-      const QueueOpts& opts) noexcept {
+  static std::size_t resolve_lane_cap(const QueueOpts& opts) {
     if constexpr (kStaticBufferSize != 0) {
-      return kStaticBufferSize;
+      return checked_pow2_cap(kStaticBufferSize, 1U, kSlotAllocBytes,
+                              kUseLanes ? kMaxLaneCount : 1U);
     } else {
-      constexpr std::size_t kMinSize = 2;
-      return std::bit_ceil(std::max(opts.max_size(), kMinSize));
+      return checked_pow2_cap(opts.max_size(), 1U, kSlotAllocBytes,
+                              kUseLanes ? kMaxLaneCount : 1U);
+    }
+  }
+
+  void init_lanes(std::size_t cap) {
+    core_.lane_cap = cap;
+    if constexpr (kUseWordLanes) {
+      core_.init(cap, kMultiConsumer);
+    } else if constexpr (kUseRichLanes) {
+      rich_.init(kMaxLaneCount * cap);
+      core_.init_rich_turns(cap, kMultiConsumer, rich_.base_turn_ptr());
     }
   }
 
@@ -157,22 +188,20 @@ class RseqLaneEngine {
     return out;
   }
 
+  LaneEngine(const QueueOpts& opts, std::size_t cap) : fallback_(opts) {
+    init_lanes(cap);
+  }
+
  public:
   using value_type = T;
 
-  explicit RseqLaneEngine(const QueueOpts& opts = QueueOpts{})
-      : fallback_(opts) {
-    const std::size_t cap = resolve_lane_cap(opts);
-    core_.lane_cap = cap;
-    if constexpr (kUseWordLanes) {
-      core_.init(cap, kMultiConsumer);
-    } else if constexpr (kUseRichLanes) {
-      rich_.init(kMaxRseqPreferred * cap);
-      core_.init_rich_turns(cap, kMultiConsumer, rich_.base_turn_ptr());
-    }
-  }
+  LaneEngine() : fallback_() { init_lanes(fallback_.capacity()); }
 
-  ~RseqLaneEngine() {
+  explicit LaneEngine(const QueueOpts& opts)
+    requires(kStaticBufferSize == 0)
+      : LaneEngine(opts, resolve_lane_cap(opts)) {}
+
+  ~LaneEngine() {
     if constexpr (kUseWordLanes) {
       core_.destroy();
     } else if constexpr (kUseRichLanes) {
@@ -180,11 +209,16 @@ class RseqLaneEngine {
         const std::uint32_t hw =
             core_.high_water_prod.load(std::memory_order_relaxed);
         for (std::uint32_t i = 0; i < hw; ++i) {
-          const std::uint64_t h = core_.meta[i].head;
-          const std::uint64_t t = core_.meta[i].tail;
+          const std::uint64_t h =
+              std::atomic_ref<std::uint64_t>(core_.meta[i].head)
+                  .load(std::memory_order_relaxed);
+          const std::uint64_t t =
+              std::atomic_ref<std::uint64_t>(core_.meta[i].tail)
+                  .load(std::memory_order_relaxed);
           for (std::uint64_t p = h; p < t; ++p) {
             const std::size_t flat = rich_flat_index(i, p);
-            if (*rich_.turn_ptr(flat) == (p * 2ULL) + 1ULL) {
+            if (rich_.turn(flat).load(std::memory_order_relaxed) ==
+                (p * 2ULL) + 1ULL) {
               rich_.storage(flat).destroy();
             }
           }
@@ -195,34 +229,33 @@ class RseqLaneEngine {
     }
   }
 
-  RseqLaneEngine(const RseqLaneEngine&) = delete;
-  RseqLaneEngine& operator=(const RseqLaneEngine&) = delete;
-  RseqLaneEngine(RseqLaneEngine&&) = delete;
-  RseqLaneEngine& operator=(RseqLaneEngine&&) = delete;
+  LaneEngine(const LaneEngine&) = delete;
+  LaneEngine& operator=(const LaneEngine&) = delete;
+  LaneEngine(LaneEngine&&) = delete;
+  LaneEngine& operator=(LaneEngine&&) = delete;
 
   template <typename... Args>
     requires std::constructible_from<T, Args...>
   THETA_FORCE_INLINE bool try_emplace(
       std::size_t* num_items,
       Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
-    if constexpr (!kUseAnyRseqLanes) {
+    if constexpr (!kUseLanes) {
+      const bool ok = fallback_.try_emplace(std::forward<Args>(args)...);
       if (num_items != nullptr) {
-        const bool ok = fallback_.try_emplace(std::forward<Args>(args)...);
-        *num_items = ok ? size() : capacity();
-        return ok;
+        report_num_items(num_items, ok);
       }
-      return fallback_.try_emplace(std::forward<Args>(args)...);
+      return ok;
     } else if constexpr (kUseWordLanes) {
       const T val(std::forward<Args>(args)...);
       const bool ok = try_push_word_fast(pack_word(val));
       if (num_items != nullptr) {
-        *num_items = ok ? std::max<std::size_t>(1U, size()) : capacity();
+        report_num_items(num_items, ok);
       }
       return ok;
     } else {
       const bool ok = try_emplace_rich(std::forward<Args>(args)...);
       if (num_items != nullptr) {
-        *num_items = ok ? std::max<std::size_t>(1U, size()) : capacity();
+        report_num_items(num_items, ok);
       }
       return ok;
     }
@@ -279,8 +312,9 @@ class RseqLaneEngine {
 
   template <typename InputIt>
   std::size_t try_push_bulk(InputIt first, std::size_t count) noexcept(
-      std::is_nothrow_constructible_v<T, decltype(*first)>) {
-    if constexpr (!kUseAnyRseqLanes) {
+      std::is_nothrow_constructible_v<T, decltype(*first)> &&
+      noexcept(*first) && noexcept(++first)) {
+    if constexpr (!kUseLanes) {
       return fallback_.try_push_bulk(first, count);
     } else if constexpr (kUseWordLanes) {
       std::size_t pushed = 0U;
@@ -306,16 +340,23 @@ class RseqLaneEngine {
     requires std::constructible_from<T, Args...>
   THETA_FORCE_INLINE void emplace(Args&&... args) noexcept(
       std::is_nothrow_constructible_v<T, Args...>) {
-    if constexpr (!kUseAnyRseqLanes) {
+    if constexpr (!kUseLanes) {
       fallback_.emplace(std::forward<Args>(args)...);
     } else if constexpr (kUseWordLanes) {
-      const std::uint64_t w = pack_word(T(std::forward<Args>(args)...));
+      const T staged(std::forward<Args>(args)...);
+      const std::uint64_t w = pack_word(staged);
       if (try_push_word_fast(w)) [[likely]] {
         return;
       }
       push_word_blocking_slow(w);
+    } else if constexpr (!std::is_nothrow_constructible_v<T, Args...>) {
+      T pending(std::forward<Args>(args)...);
+      if (try_emplace_rich_nothrow(std::move(pending))) [[likely]] {
+        return;
+      }
+      push_rich_blocking_slow(pending);
     } else {
-      if (try_emplace_rich(std::forward<Args>(args)...)) [[likely]] {
+      if (try_emplace_rich_nothrow(std::forward<Args>(args)...)) [[likely]] {
         return;
       }
       T pending(std::forward<Args>(args)...);
@@ -333,7 +374,7 @@ class RseqLaneEngine {
   THETA_FORCE_INLINE void push(T&& val) noexcept { emplace(std::move(val)); }
 
   THETA_FORCE_INLINE std::optional<T> try_pop() noexcept {
-    if constexpr (!kUseAnyRseqLanes) {
+    if constexpr (!kUseLanes) {
       return fallback_.try_pop();
     } else if constexpr (kUseWordLanes) {
       const WordPopResult res = try_pop_word_fast();
@@ -348,9 +389,7 @@ class RseqLaneEngine {
 
   THETA_FORCE_INLINE bool try_pop(T& out) noexcept(
       std::is_nothrow_move_assignable_v<T>) {
-    if constexpr (!kUseAnyRseqLanes) {
-      return fallback_.try_pop(out);
-    } else if constexpr (kUseWordLanes) {
+    if constexpr (kUseWordLanes) {
       const WordPopResult res = try_pop_word_fast();
       if (!res.ok) {
         return false;
@@ -358,19 +397,25 @@ class RseqLaneEngine {
       out = unpack_word(res.val);
       return true;
     } else {
-      return try_pop_rich_into(out);
+      std::optional<T> res = try_pop();
+      if (!res.has_value()) {
+        return false;
+      }
+      out = std::move(*res);
+      return true;
     }
   }
 
   template <typename OutputIt>
   std::size_t
   try_pop_bulk(OutputIt out, std::size_t max_count = SIZE_MAX) noexcept(
-      std::is_nothrow_move_assignable_v<T>) {
-    if constexpr (!kUseAnyRseqLanes) {
+      noexcept(*out = std::declval<T&&>()) && noexcept(++out)) {
+    if constexpr (!kUseLanes) {
       return fallback_.try_pop_bulk(out, max_count);
     } else {
       return drain(
-          [&](T&& item) noexcept(std::is_nothrow_move_assignable_v<T>) {
+          [&](T&& item) noexcept(
+              noexcept(*out = std::move(item)) && noexcept(++out)) {
             *out = std::move(item);
             ++out;
           },
@@ -381,7 +426,7 @@ class RseqLaneEngine {
   template <typename Func>
   std::size_t drain(Func&& fn, std::size_t max_count = SIZE_MAX) noexcept(
       std::is_nothrow_invocable_v<Func&, T&&>) {
-    if constexpr (!kUseAnyRseqLanes) {
+    if constexpr (!kUseLanes) {
       return fallback_.drain(std::forward<Func>(fn), max_count);
     } else if constexpr (kUseWordLanes) {
       if constexpr (!kMultiConsumer) {
@@ -410,7 +455,7 @@ class RseqLaneEngine {
   }
 
   THETA_FORCE_INLINE T pop() noexcept {
-    if constexpr (!kUseAnyRseqLanes) {
+    if constexpr (!kUseLanes) {
       return fallback_.pop();
     } else if constexpr (kUseWordLanes) {
       const WordPopResult res = try_pop_word_fast();
@@ -428,22 +473,15 @@ class RseqLaneEngine {
 
   THETA_FORCE_INLINE void pop(T& out) noexcept(
       std::is_nothrow_move_assignable_v<T>) {
-    if constexpr (kUseRichLanes) {
-      if (try_pop_rich_into(out)) [[likely]] {
-        return;
-      }
-      out = pop_rich_blocking_slow();
-    } else {
-      out = pop();
-    }
+    out = pop();
   }
 
   [[nodiscard]] std::size_t size() const noexcept {
     std::size_t total = fallback_.size();
-    if constexpr (kUseAnyRseqLanes) {
+    if constexpr (kUseLanes) {
       total += core_.approx_size();
     }
-    return total;
+    return std::min(total, max_capacity());
   }
 
   [[nodiscard]] bool empty() const noexcept { return size() == 0U; }
@@ -452,7 +490,26 @@ class RseqLaneEngine {
     return lane_cap_fast();
   }
 
+  [[nodiscard]] std::size_t per_lane_capacity() const noexcept {
+    return lane_cap_fast();
+  }
+
+  [[nodiscard]] std::size_t max_capacity() const noexcept {
+    if constexpr (kUseLanes) {
+      return static_cast<std::size_t>(kMaxLaneCount + 1U) * lane_cap_fast();
+    } else {
+      return lane_cap_fast();
+    }
+  }
+
  private:
+  THETA_FORCE_INLINE void report_num_items(std::size_t* num_items,
+                                           bool ok) const noexcept {
+    const std::size_t approx = size();
+    const std::size_t floor_v = ok ? std::size_t{1} : lane_cap_fast();
+    *num_items = std::min(max_capacity(), std::max(floor_v, approx));
+  }
+
   [[nodiscard]] THETA_FORCE_INLINE std::size_t lane_cap_fast() const noexcept {
     if constexpr (kStaticBufferSize != 0) {
       return kStaticBufferSize;
@@ -481,13 +538,13 @@ class RseqLaneEngine {
 
   template <typename... Args>
   THETA_FORCE_INLINE bool try_emplace_rich_nothrow(Args&&... args) noexcept {
-    const RichSlotClaim claim = ArchBackend::try_reserve_rich_slot_rseq(core_);
+    const RichSlotClaim claim = Policy::try_reserve_lane_rich(core_);
     if (claim.lane >= 0) [[likely]] {
       const std::size_t flat =
           rich_flat_index(static_cast<std::uint32_t>(claim.lane), claim.ticket);
       rich_.storage(flat).construct(std::forward<Args>(args)...);
-      __atomic_store_n(rich_.turn_ptr(flat), (claim.ticket * 2ULL) + 1ULL,
-                       __ATOMIC_RELEASE);
+      rich_.turn(flat).store((claim.ticket * 2ULL) + 1ULL,
+                             std::memory_order_release);
       cons_park_.notify_if_waiters();
       return true;
     }
@@ -502,34 +559,24 @@ class RseqLaneEngine {
     const std::size_t cap = lane_cap_fast();
     const std::size_t flat = rich_flat_index(lane, ticket);
     T out = rich_.storage(flat).move_and_destroy();
-    __atomic_store_n(rich_.turn_ptr(flat), (ticket + cap) * 2ULL,
-                     __ATOMIC_RELEASE);
+    rich_.turn(flat).store((ticket + cap) * 2ULL, std::memory_order_release);
     prod_park_.notify_if_waiters();
     return out;
-  }
-
-  THETA_FORCE_INLINE void finish_rich_pop_into(
-      std::uint32_t lane, std::uint64_t ticket,
-      T& dst) noexcept(std::is_nothrow_move_assignable_v<T>) {
-    const std::size_t cap = lane_cap_fast();
-    const std::size_t flat = rich_flat_index(lane, ticket);
-    rich_.storage(flat).move_into_and_destroy(dst);
-    __atomic_store_n(rich_.turn_ptr(flat), (ticket + cap) * 2ULL,
-                     __ATOMIC_RELEASE);
-    prod_park_.notify_if_waiters();
   }
 
   THETA_FORCE_INLINE std::optional<T> try_pop_rich_opt() noexcept {
     if constexpr (!kMultiConsumer) {
       const std::uint32_t cur_idx = core_.sc_cursor;
       LaneMeta& m = core_.meta[cur_idx];
-      const std::uint64_t h = m.head;
+      const std::uint64_t h = std::atomic_ref<std::uint64_t>(m.head).load(
+          std::memory_order_relaxed);
       if (core_.sc_quantum != 0U) [[likely]] {
         const std::size_t flat = rich_flat_index(cur_idx, h);
-        if (__atomic_load_n(rich_.turn_ptr(flat), __ATOMIC_ACQUIRE) ==
+        if (rich_.turn(flat).load(std::memory_order_acquire) ==
             (h * 2ULL) + 1ULL) [[likely]] {
           --core_.sc_quantum;
-          __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
+          std::atomic_ref<std::uint64_t>(m.head).store(
+              h + 1U, std::memory_order_release);
           return std::optional<T>{finish_rich_pop(cur_idx, h)};
         }
         if (cur_idx == 0U &&
@@ -549,8 +596,7 @@ class RseqLaneEngine {
       }
       return std::nullopt;
     } else {
-      const RichSlotClaim claim =
-          ArchBackend::try_claim_rich_pop_mc_home_rseq(core_);
+      const RichSlotClaim claim = Policy::try_claim_lane_rich_mc(core_);
       if (claim.lane >= 0) [[likely]] {
         return std::optional<T>{finish_rich_pop(
             static_cast<std::uint32_t>(claim.lane), claim.ticket)};
@@ -562,57 +608,6 @@ class RseqLaneEngine {
     }
   }
 
-  THETA_FORCE_INLINE bool try_pop_rich_into(T& dst) noexcept(
-      std::is_nothrow_move_assignable_v<T>) {
-    if constexpr (!kMultiConsumer) {
-      const std::uint32_t cur_idx = core_.sc_cursor;
-      LaneMeta& m = core_.meta[cur_idx];
-      const std::uint64_t h = m.head;
-      if (core_.sc_quantum != 0U) [[likely]] {
-        const std::size_t flat = rich_flat_index(cur_idx, h);
-        if (__atomic_load_n(rich_.turn_ptr(flat), __ATOMIC_ACQUIRE) ==
-            (h * 2ULL) + 1ULL) [[likely]] {
-          --core_.sc_quantum;
-          __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
-          finish_rich_pop_into(cur_idx, h, dst);
-          return true;
-        }
-        if (cur_idx == 0U &&
-            core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
-            core_.overflow_ops.load(std::memory_order_acquire) == 0U)
-            [[likely]] {
-          return false;
-        }
-      }
-      const RichSlotClaim claim = try_claim_rich_sc_slow();
-      if (claim.lane >= 0) {
-        finish_rich_pop_into(static_cast<std::uint32_t>(claim.lane),
-                             claim.ticket, dst);
-        return true;
-      }
-      if (claim.lane == -2) [[unlikely]] {
-        return try_pop_rich_fallback_into_slow(dst);
-      }
-      return false;
-    } else {
-      const RichSlotClaim claim =
-          ArchBackend::try_claim_rich_pop_mc_home_rseq(core_);
-      if (claim.lane >= 0) [[likely]] {
-        finish_rich_pop_into(static_cast<std::uint32_t>(claim.lane),
-                             claim.ticket, dst);
-        return true;
-      }
-      if (claim.lane == -1) {
-        return false;
-      }
-      return try_pop_rich_mc_steal_into_slow(dst);
-    }
-  }
-
-  // Returns trivial `{ticket, lane}` in 2 GPRs (`0` Itanium ABI `sret` spill):
-  //   `lane >= 0`: claimed `(lane, ticket)` with `m.head` advanced
-  //   `lane == -1`: all active lanes empty (`overflow_ops == 0`)
-  //   `lane == -2`: check `fallback_` (`overflow_ops != 0`)
   THETA_ALIGNED_NOINLINE RichSlotClaim try_claim_rich_sc_slow() noexcept {
     const bool quantum_expired = (core_.sc_quantum == 0U);
     const bool has_overflow =
@@ -630,13 +625,15 @@ class RseqLaneEngine {
     for (std::uint32_t step = 0U; step < hw;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
-      const std::uint64_t h = m.head;
+      const std::uint64_t h = std::atomic_ref<std::uint64_t>(m.head).load(
+          std::memory_order_relaxed);
       const std::size_t flat = rich_flat_index(idx, h);
-      if (__atomic_load_n(rich_.turn_ptr(flat), __ATOMIC_ACQUIRE) ==
+      if (rich_.turn(flat).load(std::memory_order_acquire) ==
           (h * 2ULL) + 1ULL) {
         core_.sc_cursor = static_cast<std::uint8_t>(idx);
-        core_.sc_quantum = kRseqScQuantum - 1U;
-        __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
+        core_.sc_quantum = kLaneScQuantum - 1U;
+        std::atomic_ref<std::uint64_t>(m.head).store(h + 1U,
+                                                     std::memory_order_release);
         return {h, static_cast<std::int32_t>(idx)};
       }
     }
@@ -646,53 +643,29 @@ class RseqLaneEngine {
   THETA_ALIGNED_NOINLINE std::optional<T>
   try_pop_rich_fallback_opt_slow() noexcept {
     if (auto fb = fallback_.try_pop(); fb.has_value()) {
-      core_.sc_quantum = kRseqScQuantum - 1U;
+      core_.sc_quantum = kLaneScQuantum - 1U;
       prod_park_.notify_if_waiters();
       return fb;
     }
-    const RichSlotClaim claim = try_claim_rich_sc_After_fallback_miss();
-    if (claim.lane >= 0) {
-      return std::optional<T>{finish_rich_pop(
-          static_cast<std::uint32_t>(claim.lane), claim.ticket)};
-    }
-    return std::nullopt;
-  }
-
-  THETA_ALIGNED_NOINLINE bool try_pop_rich_fallback_into_slow(T& dst) noexcept(
-      std::is_nothrow_move_assignable_v<T>) {
-    if (fallback_.try_pop(dst)) {
-      core_.sc_quantum = kRseqScQuantum - 1U;
-      prod_park_.notify_if_waiters();
-      return true;
-    }
-    const RichSlotClaim claim = try_claim_rich_sc_After_fallback_miss();
-    if (claim.lane >= 0) {
-      finish_rich_pop_into(static_cast<std::uint32_t>(claim.lane), claim.ticket,
-                           dst);
-      return true;
-    }
-    return false;
-  }
-
-  THETA_FORCE_INLINE RichSlotClaim
-  try_claim_rich_sc_After_fallback_miss() noexcept {
     const std::uint32_t hw =
         core_.high_water_prod.load(std::memory_order_acquire);
     std::uint32_t idx = step_lane_index(core_.sc_cursor, hw);
     for (std::uint32_t step = 0U; step < hw;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
-      const std::uint64_t h = m.head;
+      const std::uint64_t h = std::atomic_ref<std::uint64_t>(m.head).load(
+          std::memory_order_relaxed);
       const std::size_t flat = rich_flat_index(idx, h);
-      if (__atomic_load_n(rich_.turn_ptr(flat), __ATOMIC_ACQUIRE) ==
+      if (rich_.turn(flat).load(std::memory_order_acquire) ==
           (h * 2ULL) + 1ULL) {
         core_.sc_cursor = static_cast<std::uint8_t>(idx);
-        core_.sc_quantum = kRseqScQuantum - 1U;
-        __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
-        return {h, static_cast<std::int32_t>(idx)};
+        core_.sc_quantum = kLaneScQuantum - 1U;
+        std::atomic_ref<std::uint64_t>(m.head).store(h + 1U,
+                                                     std::memory_order_release);
+        return std::optional<T>{finish_rich_pop(idx, h)};
       }
     }
-    return {0U, -1};
+    return std::nullopt;
   }
 
   template <typename... Args>
@@ -713,7 +686,7 @@ class RseqLaneEngine {
   THETA_ALIGNED_NOINLINE std::optional<T>
   try_pop_rich_mc_steal_opt_slow() noexcept {
     for (;;) {
-      if (core_.overflow_ops.load(std::memory_order_relaxed) != 0U)
+      if (core_.overflow_ops.load(std::memory_order_acquire) != 0U)
           [[unlikely]] {
         if (auto fb = fallback_.try_pop(); fb.has_value()) {
           prod_park_.notify_if_waiters();
@@ -729,41 +702,10 @@ class RseqLaneEngine {
       if (st == 0) {
         return std::nullopt;
       }
-      const RichSlotClaim own =
-          ArchBackend::try_claim_rich_pop_mc_home_rseq(core_);
+      const RichSlotClaim own = Policy::try_claim_lane_rich_mc(core_);
       if (own.lane >= 0) {
         return std::optional<T>{
             finish_rich_pop(static_cast<std::uint32_t>(own.lane), own.ticket)};
-      }
-    }
-  }
-
-  THETA_ALIGNED_NOINLINE bool try_pop_rich_mc_steal_into_slow(T& dst) noexcept(
-      std::is_nothrow_move_assignable_v<T>) {
-    for (;;) {
-      if (core_.overflow_ops.load(std::memory_order_relaxed) != 0U)
-          [[unlikely]] {
-        if (fallback_.try_pop(dst)) {
-          prod_park_.notify_if_waiters();
-          return true;
-        }
-      }
-      std::uint32_t lane = 0;
-      std::uint64_t ticket = 0;
-      const int st = core_.try_steal_rich_slot_slow(lane, ticket);
-      if (st > 0) {
-        finish_rich_pop_into(lane, ticket, dst);
-        return true;
-      }
-      if (st == 0) {
-        return false;
-      }
-      const RichSlotClaim own =
-          ArchBackend::try_claim_rich_pop_mc_home_rseq(core_);
-      if (own.lane >= 0) {
-        finish_rich_pop_into(static_cast<std::uint32_t>(own.lane), own.ticket,
-                             dst);
-        return true;
       }
     }
   }
@@ -786,12 +728,15 @@ class RseqLaneEngine {
       }
       return out.has_value();
     });
+    if (!out.has_value()) {
+      std::unreachable();
+    }
     return std::move(*out);
   }
 
   THETA_FORCE_INLINE bool try_push_word_fast(std::uint64_t val) noexcept {
     const RseqPushResult res =
-        ArchBackend::try_push_word_rseq(core_, cons_park_, val);
+        Policy::try_push_lane_word(core_, cons_park_, val);
     if (res == RseqPushResult::Pushed) [[likely]] {
       return true;
     }
@@ -806,7 +751,7 @@ class RseqLaneEngine {
       return try_pop_word_sc();
     } else {
       const WordHomePopResult fast =
-          ArchBackend::try_pop_word_mc_home_rseq(core_, prod_park_);
+          Policy::try_pop_lane_word_mc(core_, prod_park_);
       if (fast.status > 0) [[likely]] {
         return {fast.val, true};
       }
@@ -817,17 +762,17 @@ class RseqLaneEngine {
     }
   }
 
-  // Single-consumer MPSC fast path: Deficit Round-Robin (`kRseqScQuantum = 64`)
-  // across active lanes — amortizes local `tail_cache` buffering by 64x while
-  // guaranteeing strict O(15 * 64) starvation freedom under infinite flood,
-  // returning `WordPopResult` in 2 GPRs (`0` address-taken stack spills).
   [[nodiscard]] THETA_FORCE_INLINE WordPopResult try_pop_word_sc() noexcept {
     const std::uint32_t cur_idx = core_.sc_cursor;
     LaneMeta& m = core_.meta[cur_idx];
-    const std::uint64_t h = m.head;
+    const std::uint64_t h =
+        std::atomic_ref<std::uint64_t>(m.head).load(std::memory_order_relaxed);
     if (core_.sc_quantum != 0U) [[likely]] {
-      if (h == m.tail_cache) {
-        const std::uint64_t tc = __atomic_load_n(&m.tail, __ATOMIC_ACQUIRE);
+      std::uint64_t tc = std::atomic_ref<std::uint64_t>(m.tail_cache)
+                             .load(std::memory_order_relaxed);
+      if (h == tc) {
+        tc = std::atomic_ref<std::uint64_t>(m.tail).load(
+            std::memory_order_acquire);
         if (h == tc) {
           if (cur_idx == 0U &&
               core_.high_water_prod.load(std::memory_order_acquire) <= 1U &&
@@ -837,11 +782,15 @@ class RseqLaneEngine {
           }
           return try_pop_word_sc_slow();
         }
-        m.tail_cache = tc;
+        std::atomic_ref<std::uint64_t>(m.tail_cache)
+            .store(tc, std::memory_order_relaxed);
       }
       --core_.sc_quantum;
-      const std::uint64_t val = m.data_cons[h & m.mask_cons];
-      __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
+      const std::uint64_t val =
+          std::atomic_ref<std::uint64_t>(m.data_cons[h & m.mask_cons])
+              .load(std::memory_order_relaxed);
+      std::atomic_ref<std::uint64_t>(m.head).store(h + 1U,
+                                                   std::memory_order_release);
       prod_park_.notify_if_waiters();
       return {val, true};
     }
@@ -856,7 +805,7 @@ class RseqLaneEngine {
     if (quantum_expired && has_overflow) [[unlikely]] {
       T fb_item;
       if (fallback_.try_pop(fb_item)) {
-        core_.sc_quantum = kRseqScQuantum - 1U;
+        core_.sc_quantum = kLaneScQuantum - 1U;
         prod_park_.notify_if_waiters();
         return {pack_word(fb_item), true};
       }
@@ -869,14 +818,20 @@ class RseqLaneEngine {
     for (std::uint32_t step = 0U; step < hw;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
-      const std::uint64_t h = m.head;
-      const std::uint64_t t = __atomic_load_n(&m.tail, __ATOMIC_ACQUIRE);
+      const std::uint64_t h = std::atomic_ref<std::uint64_t>(m.head).load(
+          std::memory_order_relaxed);
+      const std::uint64_t t = std::atomic_ref<std::uint64_t>(m.tail).load(
+          std::memory_order_acquire);
       if (h != t) {
-        m.tail_cache = t;
+        std::atomic_ref<std::uint64_t>(m.tail_cache)
+            .store(t, std::memory_order_relaxed);
         core_.sc_cursor = static_cast<std::uint8_t>(idx);
-        core_.sc_quantum = kRseqScQuantum - 1U;
-        const std::uint64_t val = m.data_cons[h & m.mask_cons];
-        __atomic_store_n(&m.head, h + 1U, __ATOMIC_RELEASE);
+        core_.sc_quantum = kLaneScQuantum - 1U;
+        const std::uint64_t val =
+            std::atomic_ref<std::uint64_t>(m.data_cons[h & m.mask_cons])
+                .load(std::memory_order_relaxed);
+        std::atomic_ref<std::uint64_t>(m.head).store(h + 1U,
+                                                     std::memory_order_release);
         prod_park_.notify_if_waiters();
         return {val, true};
       }
@@ -884,7 +839,7 @@ class RseqLaneEngine {
     if (has_overflow) {
       T fb_item;
       if (fallback_.try_pop(fb_item)) {
-        core_.sc_quantum = kRseqScQuantum - 1U;
+        core_.sc_quantum = kLaneScQuantum - 1U;
         prod_park_.notify_if_waiters();
         return {pack_word(fb_item), true};
       }
@@ -906,11 +861,15 @@ class RseqLaneEngine {
     for (std::uint32_t step = 0U; step < hw && keep_going && total < max_count;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
-      const std::uint64_t h = m.head;
-      std::uint64_t t = m.tail_cache;
+      const std::uint64_t h = std::atomic_ref<std::uint64_t>(m.head).load(
+          std::memory_order_relaxed);
+      std::uint64_t t = std::atomic_ref<std::uint64_t>(m.tail_cache)
+                            .load(std::memory_order_relaxed);
       if (h == t) {
-        t = __atomic_load_n(&m.tail, __ATOMIC_ACQUIRE);
-        m.tail_cache = t;
+        t = std::atomic_ref<std::uint64_t>(m.tail).load(
+            std::memory_order_acquire);
+        std::atomic_ref<std::uint64_t>(m.tail_cache)
+            .store(t, std::memory_order_relaxed);
         if (h == t) {
           continue;
         }
@@ -919,20 +878,34 @@ class RseqLaneEngine {
       const auto avail = static_cast<std::size_t>(t - h);
       const std::size_t limit = std::min(max_count - total, avail);
       std::size_t consumed = 0U;
-      for (; consumed < limit; ++consumed) {
-        const std::uint64_t w = m.data_cons[(h + consumed) & m.mask_cons];
+      const struct WordLaneCommitGuard {
+        LaneEngine* self;
+        LaneMeta* meta;
+        std::uint64_t start_h;
+        std::size_t* count;
+        ~WordLaneCommitGuard() noexcept {
+          if (*count > 0U) {
+            std::atomic_ref<std::uint64_t>(meta->head)
+                .store(start_h + *count, std::memory_order_release);
+            self->prod_park_.notify_if_waiters();
+          }
+        }
+      } lane_guard{this, &m, h, &consumed};
+
+      while (consumed < limit) {
+        const std::uint64_t w = std::atomic_ref<std::uint64_t>(
+                                    m.data_cons[(h + consumed) & m.mask_cons])
+                                    .load(std::memory_order_relaxed);
+        ++consumed;
         if (!invoke_drain_visitor(fn, unpack_word(w))) {
-          ++consumed;
           keep_going = false;
           break;
         }
       }
-      __atomic_store_n(&m.head, h + consumed, __ATOMIC_RELEASE);
-      prod_park_.notify_if_waiters();
       total += consumed;
     }
     if (keep_going && total < max_count &&
-        core_.overflow_ops.load(std::memory_order_relaxed) != 0U) {
+        core_.overflow_ops.load(std::memory_order_acquire) != 0U) {
       const std::size_t fb_n = fallback_.drain(
           [&](T&& item) noexcept(std::is_nothrow_invocable_v<Func&, T&&>) {
             return invoke_drain_visitor(fn, std::move(item));
@@ -961,17 +934,19 @@ class RseqLaneEngine {
     for (std::uint32_t step = 0U; step < hw && keep_going && total < max_count;
          ++step, idx = step_lane_index(idx, hw)) {
       LaneMeta& m = core_.meta[idx];
-      const std::uint64_t h = m.head;
+      const std::uint64_t h = std::atomic_ref<std::uint64_t>(m.head).load(
+          std::memory_order_relaxed);
       const std::size_t max_lane = max_count - total;
       std::size_t consumed = 0U;
       const struct LaneCommitGuard {
-        RseqLaneEngine* self;
+        LaneEngine* self;
         LaneMeta* meta;
         std::uint64_t start_h;
         std::size_t* count;
         ~LaneCommitGuard() noexcept {
           if (*count > 0U) {
-            __atomic_store_n(&meta->head, start_h + *count, __ATOMIC_RELEASE);
+            std::atomic_ref<std::uint64_t>(meta->head)
+                .store(start_h + *count, std::memory_order_release);
             self->prod_park_.notify_if_waiters();
           }
         }
@@ -980,22 +955,14 @@ class RseqLaneEngine {
       while (consumed < max_lane) {
         const std::uint64_t p_idx = h + consumed;
         const std::size_t flat = rich_flat_index(idx, p_idx);
-        if (__atomic_load_n(rich_.turn_ptr(flat), __ATOMIC_ACQUIRE) !=
+        if (rich_.turn(flat).load(std::memory_order_acquire) !=
             (p_idx * 2ULL) + 1ULL) {
           break;
         }
         ++consumed;
-        const struct RichSlotCleanup {
-          T* ptr;
-          std::uint64_t* turn_p;
-          std::uint64_t next_turn;
-          ~RichSlotCleanup() noexcept {
-            std::destroy_at(ptr);
-            __atomic_store_n(turn_p, next_turn, __ATOMIC_RELEASE);
-          }
-        } slot_cleanup{rich_.storage(flat).ptr(), rich_.turn_ptr(flat),
-                       (p_idx + cap) * 2ULL};
-        if (!invoke_drain_visitor(fn, std::move(*slot_cleanup.ptr))) {
+        T item = rich_.storage(flat).move_and_destroy();
+        rich_.turn(flat).store((p_idx + cap) * 2ULL, std::memory_order_release);
+        if (!invoke_drain_visitor(fn, std::move(item))) {
           keep_going = false;
           break;
         }
@@ -1006,7 +973,7 @@ class RseqLaneEngine {
       }
     }
     if (keep_going && total < max_count &&
-        core_.overflow_ops.load(std::memory_order_relaxed) != 0U) {
+        core_.overflow_ops.load(std::memory_order_acquire) != 0U) {
       const std::size_t fb_n = fallback_.drain(
           [&](T&& item) noexcept(std::is_nothrow_invocable_v<Func&, T&&>) {
             return invoke_drain_visitor(fn, std::move(item));
@@ -1024,14 +991,13 @@ class RseqLaneEngine {
   std::size_t drain_rich_mc(Func& fn, std::size_t max_count) noexcept(
       std::is_nothrow_invocable_v<Func&, T&&>) {
     std::size_t count = 0U;
-    const std::size_t cap = lane_cap_fast();
     while (count < max_count) {
-      RichSlotClaim claim = ArchBackend::try_claim_rich_pop_mc_home_rseq(core_);
+      RichSlotClaim claim = Policy::try_claim_lane_rich_mc(core_);
       if (claim.lane < 0) {
         if (claim.lane == -1) {
           break;
         }
-        if (core_.overflow_ops.load(std::memory_order_relaxed) != 0U)
+        if (core_.overflow_ops.load(std::memory_order_acquire) != 0U)
             [[unlikely]] {
           if (auto fb = fallback_.try_pop(); fb.has_value()) {
             prod_park_.notify_if_waiters();
@@ -1054,21 +1020,9 @@ class RseqLaneEngine {
         }
       }
       ++count;
-      const std::size_t flat =
-          rich_flat_index(static_cast<std::uint32_t>(claim.lane), claim.ticket);
-      const struct RichSlotCleanup {
-        RseqLaneEngine* self;
-        T* ptr;
-        std::uint64_t* turn_p;
-        std::uint64_t next_turn;
-        ~RichSlotCleanup() noexcept {
-          std::destroy_at(ptr);
-          __atomic_store_n(turn_p, next_turn, __ATOMIC_RELEASE);
-          self->prod_park_.notify_if_waiters();
-        }
-      } slot_cleanup{this, rich_.storage(flat).ptr(), rich_.turn_ptr(flat),
-                     (claim.ticket + cap) * 2ULL};
-      if (!invoke_drain_visitor(fn, std::move(*slot_cleanup.ptr))) {
+      T item =
+          finish_rich_pop(static_cast<std::uint32_t>(claim.lane), claim.ticket);
+      if (!invoke_drain_visitor(fn, std::move(item))) {
         break;
       }
     }
@@ -1092,7 +1046,7 @@ class RseqLaneEngine {
   [[nodiscard]] THETA_ALIGNED_NOINLINE WordPopResult
   try_pop_word_mc_steal_slow() noexcept {
     for (;;) {
-      if (core_.overflow_ops.load(std::memory_order_relaxed) != 0U)
+      if (core_.overflow_ops.load(std::memory_order_acquire) != 0U)
           [[unlikely]] {
         T fb_item;
         if (fallback_.try_pop(fb_item)) {
@@ -1109,7 +1063,7 @@ class RseqLaneEngine {
         return {0U, false};
       }
       const WordHomePopResult own =
-          ArchBackend::try_pop_word_mc_home_rseq(core_, prod_park_);
+          Policy::try_pop_lane_word_mc(core_, prod_park_);
       if (own.status > 0) {
         return {own.val, true};
       }
@@ -1144,12 +1098,12 @@ class RseqLaneEngine {
     return out;
   }
 
-  RseqLaneCore core_{};
+  LaneCore core_{};
   [[no_unique_address]]
   std::conditional_t<kUseRichLanes, RichLanePool<T>, EmptyRichLanePool> rich_{};
   FallbackQueue fallback_;
-  alignas(kHardwareDestructiveInterferenceSize) AsymmetricParkLot prod_park_;
-  AsymmetricParkLot cons_park_;
+  alignas(kHardwareDestructiveInterferenceSize) ParkLot prod_park_;
+  ParkLot cons_park_;
 };
 
 }  // namespace theta::queue::detail

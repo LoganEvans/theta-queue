@@ -5,7 +5,6 @@
 #include "queue_odr_helper.hpp"
 
 #include <cstdint>
-#include <theta/portable/queue.hpp>
 #include <theta/queue.hpp>
 
 namespace theta::test_odr {
@@ -19,8 +18,8 @@ std::uint64_t exercise_queues_in_second_tu(std::uint64_t seed) noexcept {
   USPSCQueue<std::uint64_t, 4> uspsc;
   UMPSCQueue<std::uint64_t, 4> umpsc;
   UMPMCQueue<std::uint64_t, 4> umpmc;
-  portable::FastMPSCQueue<std::uint64_t, 32> p_fast_mpsc;
-  portable::FastMPMCQueue<std::uint64_t, 32> p_fast_mpmc;
+  arch::portable::FastMPSCQueue<std::uint64_t, 32> p_fast_mpsc;
+  arch::portable::FastMPMCQueue<std::uint64_t, 32> p_fast_mpmc;
 
   spsc.push(seed + 1U);
   mpsc.push(spsc.pop() + 2U);

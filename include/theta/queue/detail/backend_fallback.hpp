@@ -10,7 +10,7 @@
 
 namespace theta::queue::detail {
 
-struct ArchBackend {
+struct ArchAsmBackend {
   static constexpr bool kHasRseqLanes = false;
 
   static THETA_FORCE_INLINE void cpu_relax() noexcept {
@@ -27,27 +27,6 @@ struct ArchBackend {
 
   [[nodiscard]] static THETA_FORCE_INLINE std::int32_t current_cpu() noexcept {
     return current_cpu_os_fallback();
-  }
-
-  static RseqPushResult try_push_word_rseq(RseqLaneCore& /*core*/,
-                                           AsymmetricParkLot& /*cons_park*/,
-                                           std::uint64_t /*val*/) noexcept {
-    return RseqPushResult::Overflow;
-  }
-
-  static WordHomePopResult try_pop_word_mc_home_rseq(
-      RseqLaneCore& /*core*/, AsymmetricParkLot& /*prod_park*/) noexcept {
-    return {0U, -1};
-  }
-
-  static RichSlotClaim try_reserve_rich_slot_rseq(
-      RseqLaneCore& /*core*/) noexcept {
-    return {0U, -2};
-  }
-
-  static RichSlotClaim try_claim_rich_pop_mc_home_rseq(
-      RseqLaneCore& /*core*/) noexcept {
-    return {0U, -3};
   }
 };
 

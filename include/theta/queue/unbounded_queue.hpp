@@ -22,36 +22,27 @@
 #include <utility>
 
 namespace theta {
+namespace queue::detail {
 
-// Elastic flat-slab unbounded concurrent queue (`UnboundedQueue`) with
-// topology-specialized aliases:
-// - `USPSCQueue<T, kLgSlab>` (`SingleProducer=true,  SingleConsumer=true`):
-//   Wraps circularly in-place inside a single 128B-isolated flat slab while
-//   `depth < 2^kLgSlab`, and chains/recycles flat slabs lock-free on bursts.
-// - `UMPSCQueue<T, kLgSlab>` (`SingleProducer=false, SingleConsumer=true`):
-//   `fetch_add` producer ticket + bounced hybrid `{turn, T}` slabs + zero-RMW
-//   single-consumer slab reader + type-stable recycled slab pool.
-// - `UMPMCQueue<T, kLgSlab>` (`SingleProducer=false, SingleConsumer=false`):
-//   Type-stable pooled elastic slabs with zero per-op Hazard Pointers,
-//   128B page-local slot bouncing, and contention-gated `PREFETCHW` hints.
-template <QueueElement T, bool kSingleProducer = false,
+// Elastic flat-slab unbounded concurrent queue (`BasicUnboundedQueue`)
+// parameterized over backend policy (`LinuxRseqPolicy` / `PortablePolicy`).
+template <typename Policy, QueueElement T, bool kSingleProducer = false,
           bool kSingleConsumer = false, std::size_t kLgSlab = 9>
-class UnboundedQueue;
+class BasicUnboundedQueue;
 
 // ============================================================================
 // Specialization 1: Unbounded SPSC (`USPSCQueue`) — Circular-Then-Chained Slabs
 // ============================================================================
-template <QueueElement T, std::size_t kLgSlab>
-class UnboundedQueue<T, true, true, kLgSlab> {
+template <typename Policy, QueueElement T, std::size_t kLgSlab>
+class BasicUnboundedQueue<Policy, T, true, true, kLgSlab> {
   static_assert(kLgSlab >= 2 && kLgSlab <= 20,
                 "kLgSlab must be in [2, 20] (4 .. 1,048,576 slots per slab)");
 
   static constexpr std::size_t kSlabCap = std::size_t{1} << kLgSlab;
   static constexpr std::size_t kMask = kSlabCap - 1U;
-  using Slot = queue::detail::RawSlotStorage<T>;
+  using Slot = RawSlotStorage<T>;
+  using ParkLot = typename Policy::AsymmetricPark;
 
-  // 128B separation between `write_pos`/`next` header and `data[0]` prevents
-  // Intel L2 adjacent-line spatial prefetcher false sharing.
   struct alignas(kHardwareDestructiveInterferenceSize) Slab {
     alignas(kHardwareDestructiveInterferenceSize)
         std::atomic<std::uint64_t> write_pos{0};
@@ -62,21 +53,19 @@ class UnboundedQueue<T, true, true, kLgSlab> {
   };
 
   static Slab* alloc_slab() {
-    Slab* raw = queue::detail::aligned_alloc_uninit<Slab>(1U);
+    Slab* raw = aligned_alloc_uninit<Slab>(1U);
     std::construct_at(&raw->write_pos, std::uint64_t{0});
     std::construct_at(&raw->next, nullptr);
     raw->free_next = nullptr;
     return raw;
   }
 
-  static void free_slab(Slab* s) noexcept {
-    queue::detail::aligned_free_uninit(s);
-  }
+  static void free_slab(Slab* s) noexcept { aligned_free_uninit(s); }
 
  public:
   using value_type = T;
 
-  UnboundedQueue() {
+  BasicUnboundedQueue() {
     Slab* initial = alloc_slab();
     prod_slab_ = initial;
     cons_slab_ = initial;
@@ -84,7 +73,7 @@ class UnboundedQueue<T, true, true, kLgSlab> {
     active_cons_slab_.store(initial, std::memory_order_relaxed);
   }
 
-  ~UnboundedQueue() {
+  ~BasicUnboundedQueue() {
     if constexpr (!std::is_trivially_destructible_v<T>) {
       while (try_pop().has_value()) {
       }
@@ -103,10 +92,10 @@ class UnboundedQueue<T, true, true, kLgSlab> {
     }
   }
 
-  UnboundedQueue(const UnboundedQueue&) = delete;
-  UnboundedQueue& operator=(const UnboundedQueue&) = delete;
-  UnboundedQueue(UnboundedQueue&&) = delete;
-  UnboundedQueue& operator=(UnboundedQueue&&) = delete;
+  BasicUnboundedQueue(const BasicUnboundedQueue&) = delete;
+  BasicUnboundedQueue& operator=(const BasicUnboundedQueue&) = delete;
+  BasicUnboundedQueue(BasicUnboundedQueue&&) = delete;
+  BasicUnboundedQueue& operator=(BasicUnboundedQueue&&) = delete;
 
   template <typename... Args>
     requires std::constructible_from<T, Args...>
@@ -154,20 +143,37 @@ class UnboundedQueue<T, true, true, kLgSlab> {
 
   template <typename InputIt>
   std::size_t try_push_bulk(InputIt first, std::size_t count) noexcept(
-      std::is_nothrow_constructible_v<T, decltype(*first)>) {
+      std::is_nothrow_constructible_v<T, decltype(*first)> &&
+      noexcept(*first) && noexcept(++first)) {
     if (count == 0U) {
       return 0U;
     }
     Slab* s = prod_slab_;
     const std::uint64_t w = prod_w_;
-    if (w + count - prod_r_cache_ <= kSlabCap) [[likely]] {
-      for (std::size_t i = 0; i < count; ++i, ++first) {
-        s->data[static_cast<std::size_t>(w + i) & kMask].construct(*first);
+    if (count <= kSlabCap && (w - prod_r_cache_) <= (kSlabCap - count))
+        [[likely]] {
+      std::size_t constructed = 0U;
+      const struct PushCommitGuard {
+        BasicUnboundedQueue* self;
+        Slab* slab;
+        std::uint64_t base_w;
+        std::size_t* pushed_count;
+        ~PushCommitGuard() noexcept {
+          if (*pushed_count > 0U) {
+            const std::uint64_t new_w = base_w + *pushed_count;
+            self->prod_w_ = new_w;
+            slab->write_pos.store(new_w, std::memory_order_release);
+            self->cons_park_.notify_if_waiters();
+          }
+        }
+      } commit{this, s, w, &constructed};
+
+      for (; constructed < count; ++first) {
+        s->data[static_cast<std::size_t>(w + constructed) & kMask].construct(
+            *first);
+        ++constructed;
       }
-      prod_w_ = w + count;
-      s->write_pos.store(w + count, std::memory_order_release);
-      cons_park_.notify_if_waiters();
-      return count;
+      return constructed;
     }
     for (std::size_t i = 0; i < count; ++i, ++first) {
       emplace(*first);
@@ -201,40 +207,21 @@ class UnboundedQueue<T, true, true, kLgSlab> {
   }
 
   bool try_pop(T& out) noexcept(std::is_nothrow_move_assignable_v<T>) {
-    const std::uint64_t r = cons_r_;
-    Slab* s = cons_slab_;
-    if (r == cons_w_cache_) {
-      const std::uint64_t w = s->write_pos.load(std::memory_order_acquire);
-      if (r == w) {
-        if (s->next.load(std::memory_order_acquire) == nullptr) [[likely]] {
-          return false;
-        }
-        std::optional<T> slow = pop_advance_slab_slow(r);
-        if (!slow.has_value()) {
-          return false;
-        }
-        out = std::move(*slow);
-        return true;
-      }
-      cons_w_cache_ = w;
-      cons_is_same_slab_ = (s->next.load(std::memory_order_relaxed) == nullptr);
+    std::optional<T> res = try_pop();
+    if (!res.has_value()) {
+      return false;
     }
-    s->data[static_cast<std::size_t>(r) & kMask].move_into_and_destroy(out);
-    cons_r_ = r + 1U;
-    if (cons_is_same_slab_) [[likely]] {
-      active_read_pos_.store(r + 1U, std::memory_order_release);
-    } else {
-      total_popped_.store(r + 1U, std::memory_order_relaxed);
-    }
+    out = std::move(*res);
     return true;
   }
 
   template <typename OutputIt>
   std::size_t
   try_pop_bulk(OutputIt out, std::size_t max_count = SIZE_MAX) noexcept(
-      std::is_nothrow_move_assignable_v<T>) {
+      noexcept(*out = std::declval<T&&>()) && noexcept(++out)) {
     return drain(
-        [&](T&& item) noexcept(std::is_nothrow_move_assignable_v<T>) {
+        [&](T&& item) noexcept(
+            noexcept(*out = std::move(item)) && noexcept(++out)) {
           *out = std::move(item);
           ++out;
         },
@@ -259,7 +246,7 @@ class UnboundedQueue<T, true, true, kLgSlab> {
             break;
           }
           ++total;
-          if (!queue::detail::invoke_drain_visitor(fn, std::move(*slow))) {
+          if (!invoke_drain_visitor(fn, std::move(*slow))) {
             break;
           }
           continue;
@@ -272,25 +259,35 @@ class UnboundedQueue<T, true, true, kLgSlab> {
       const std::size_t limit = std::min(max_count - total, avail);
       std::size_t consumed = 0U;
       bool stop = false;
-      for (; consumed < limit; ++consumed) {
+
+      const struct DrainCommitGuard {
+        BasicUnboundedQueue* self;
+        std::uint64_t start_r;
+        std::size_t* count;
+        std::size_t* total_acc;
+        ~DrainCommitGuard() noexcept {
+          if (*count > 0U) {
+            const std::uint64_t new_r = start_r + *count;
+            self->cons_r_ = new_r;
+            if (self->cons_is_same_slab_) [[likely]] {
+              self->active_read_pos_.store(new_r, std::memory_order_release);
+            } else {
+              self->total_popped_.store(new_r, std::memory_order_relaxed);
+            }
+            *total_acc += *count;
+          }
+        }
+      } guard{this, r, &consumed, &total};
+
+      while (consumed < limit) {
         Slot& slot = s->data[static_cast<std::size_t>(r + consumed) & kMask];
-        T* p = slot.ptr();
-        const bool cont =
-            queue::detail::invoke_drain_visitor(fn, std::move(*p));
-        std::destroy_at(p);
-        if (!cont) {
-          ++consumed;
+        T item = slot.move_and_destroy();
+        ++consumed;
+        if (!invoke_drain_visitor(fn, std::move(item))) {
           stop = true;
           break;
         }
       }
-      cons_r_ = r + consumed;
-      if (cons_is_same_slab_) [[likely]] {
-        active_read_pos_.store(r + consumed, std::memory_order_release);
-      } else {
-        total_popped_.store(r + consumed, std::memory_order_relaxed);
-      }
-      total += consumed;
       if (stop) {
         break;
       }
@@ -348,9 +345,21 @@ class UnboundedQueue<T, true, true, kLgSlab> {
       }
     }
     Slab* ns = pop_free_slab();
+    struct SlabRecycleOnThrow {
+      BasicUnboundedQueue* self;
+      Slab* pending;
+      ~SlabRecycleOnThrow() noexcept {
+        if (pending != nullptr) {
+          self->push_free_slab(pending);
+        }
+      }
+    } slab_guard{this, ns};
+
     ns->next.store(nullptr, std::memory_order_relaxed);
     ns->data[static_cast<std::size_t>(w) & kMask].construct(
         std::forward<Args>(args)...);
+    slab_guard.pending = nullptr;
+
     ns->write_pos.store(w + 1U, std::memory_order_release);
     prod_slab_ = ns;
     prod_w_ = w + 1U;
@@ -416,8 +425,7 @@ class UnboundedQueue<T, true, true, kLgSlab> {
         head, s, std::memory_order_release, std::memory_order_relaxed));
   }
 
-  alignas(kHardwareDestructiveInterferenceSize) queue::detail::AsymmetricParkLot
-      cons_park_;
+  alignas(kHardwareDestructiveInterferenceSize) ParkLot cons_park_;
 
   alignas(kHardwareDestructiveInterferenceSize) Slab* prod_slab_{nullptr};
   std::uint64_t prod_w_{0};
@@ -439,17 +447,13 @@ class UnboundedQueue<T, true, true, kLgSlab> {
 
 // ============================================================================
 // Specialization 2: Multi-Producer Unbounded (`UMPSCQueue` & `UMPMCQueue`)
-//   - Type-stable pooled elastic slabs (zero Hazard Pointers on push/pop)
-//   - Hybrid fused/separated `{turn, T}` storage + 128B page-local bounce
-//   - Single-consumer specialization (`kSingleConsumer == true`) elides
-//     consumer `CAS` and `consumed` RMWs on `try_pop`.
 // ============================================================================
-template <QueueElement T, bool kSingleProducer, bool kSingleConsumer,
-          std::size_t kLgSlab>
-class UnboundedQueue {
+template <typename Policy, QueueElement T, bool kSingleProducer,
+          bool kSingleConsumer, std::size_t kLgSlab>
+class BasicUnboundedQueue {
   static_assert(
       !kSingleProducer || !kSingleConsumer,
-      "SPSC should match the <T, true, true, kLgSlab> specialization");
+      "SPSC should match the <Policy, T, true, true, kLgSlab> specialization");
   static_assert(kLgSlab >= 2 && kLgSlab <= 20,
                 "kLgSlab must be in [2, 20] (4 .. 1,048,576 slots per slab)");
 
@@ -460,6 +464,9 @@ class UnboundedQueue {
   static constexpr std::uint32_t kFlagReadyToRecycle =
       kFlagAllConsumed | kFlagIsHead;
 
+  using Backend = typename Policy::Backend;
+  using ParkLot = typename Policy::AsymmetricPark;
+
   struct Slab {
     std::atomic<std::uint64_t> slab_id{0};
     std::atomic<Slab*> next{nullptr};
@@ -467,7 +474,7 @@ class UnboundedQueue {
     std::atomic<std::uint32_t> retire_state{0};
     Slab* pool_next{nullptr};
     Slab* all_next{nullptr};
-    queue::detail::TurnSlotArray<T> slots;
+    TurnSlotArray<T, Backend> slots;
 
     explicit Slab(std::uint64_t id) : slab_id(id), slots(kSlabCap) {}
   };
@@ -475,14 +482,14 @@ class UnboundedQueue {
  public:
   using value_type = T;
 
-  UnboundedQueue() {
+  BasicUnboundedQueue() {
     Slab* s = alloc_fresh_slab(0U);
     s->retire_state.store(kFlagIsHead, std::memory_order_relaxed);
     head_slab_.store(s, std::memory_order_relaxed);
     tail_slab_.store(s, std::memory_order_relaxed);
   }
 
-  ~UnboundedQueue() {
+  ~BasicUnboundedQueue() {
     if constexpr (!std::is_trivially_destructible_v<T>) {
       while (try_pop().has_value()) {
       }
@@ -495,33 +502,20 @@ class UnboundedQueue {
     }
   }
 
-  UnboundedQueue(const UnboundedQueue&) = delete;
-  UnboundedQueue& operator=(const UnboundedQueue&) = delete;
-  UnboundedQueue(UnboundedQueue&&) = delete;
-  UnboundedQueue& operator=(UnboundedQueue&&) = delete;
+  BasicUnboundedQueue(const BasicUnboundedQueue&) = delete;
+  BasicUnboundedQueue& operator=(const BasicUnboundedQueue&) = delete;
+  BasicUnboundedQueue(BasicUnboundedQueue&&) = delete;
+  BasicUnboundedQueue& operator=(BasicUnboundedQueue&&) = delete;
 
   template <typename... Args>
     requires std::constructible_from<T, Args...>
   void emplace(Args&&... args) noexcept(
       std::is_nothrow_constructible_v<T, Args...>) {
-    Slab* s = tail_slab_.load(std::memory_order_acquire);
-    const std::uint64_t t =
-        kSingleProducer ? fetch_inc_sp(tail_)
-                        : tail_.fetch_add(1U, std::memory_order_relaxed);
-    const std::uint64_t want_id = t >> kLgSlab;
-    if (s->slab_id.load(std::memory_order_acquire) != want_id) [[unlikely]] {
-      s = find_or_create_slab(s, want_id);
-    }
-    const std::size_t phys = queue::detail::remap_slot_index(
-        static_cast<std::size_t>(t) & kMask, kLgSlab);
-    if (pf_gate_.should_prefetch()) {
-      s->slots.prefetch_write(phys);
-    }
-    s->slots.storage(phys).construct(std::forward<Args>(args)...);
-    s->slots.turn(phys).store(t + 1U, std::memory_order_release);
-    cons_park_.notify_if_waiters();
-    if (((t + 1U) & kMask) == 0U) [[unlikely]] {
-      advance_tail_slab(s, want_id + 1U);
+    if constexpr (!std::is_nothrow_constructible_v<T, Args...>) {
+      T staged(std::forward<Args>(args)...);
+      emplace_staged(std::move(staged));
+    } else {
+      emplace_staged(std::forward<Args>(args)...);
     }
   }
 
@@ -554,35 +548,45 @@ class UnboundedQueue {
 
   template <typename InputIt>
   std::size_t try_push_bulk(InputIt first, std::size_t count) noexcept(
-      std::is_nothrow_constructible_v<T, decltype(*first)>) {
+      std::is_nothrow_constructible_v<T, decltype(*first)> &&
+      noexcept(*first) && noexcept(++first)) {
     if (count == 0U) {
       return 0U;
     }
-    Slab* s = tail_slab_.load(std::memory_order_acquire);
-    const std::uint64_t base =
-        kSingleProducer ? fetch_add_sp(tail_, count)
-                        : tail_.fetch_add(count, std::memory_order_relaxed);
-    const bool do_pf = pf_gate_.should_prefetch();
+    if constexpr (!std::is_nothrow_constructible_v<T, decltype(*first)> ||
+                  !noexcept(*first) || !noexcept(++first)) {
+      for (std::size_t i = 0; i < count; ++i, ++first) {
+        emplace(*first);
+      }
+      return count;
+    } else {
+      Slab* s = tail_slab_.load(std::memory_order_acquire);
+      const std::uint64_t base =
+          kSingleProducer ? fetch_add_sp(tail_, count)
+                          : tail_.fetch_add(count, std::memory_order_relaxed);
+      const bool do_pf = pf_gate_.should_prefetch();
 
-    for (std::size_t i = 0; i < count; ++i, ++first) {
-      const std::uint64_t t = base + i;
-      const std::uint64_t want_id = t >> kLgSlab;
-      if (s->slab_id.load(std::memory_order_acquire) != want_id) [[unlikely]] {
-        s = find_or_create_slab(s, want_id);
+      for (std::size_t i = 0; i < count; ++i, ++first) {
+        const std::uint64_t t = base + i;
+        const std::uint64_t want_id = t >> kLgSlab;
+        if (s->slab_id.load(std::memory_order_acquire) != want_id)
+            [[unlikely]] {
+          s = find_or_create_slab(s, want_id);
+        }
+        const std::size_t phys =
+            remap_slot_index(static_cast<std::size_t>(t) & kMask, kLgSlab);
+        if (do_pf) {
+          s->slots.prefetch_write(phys);
+        }
+        s->slots.storage(phys).construct(*first);
+        s->slots.turn(phys).store(t + 1U, std::memory_order_release);
+        if (((t + 1U) & kMask) == 0U) [[unlikely]] {
+          advance_tail_slab(s, want_id + 1U);
+        }
       }
-      const std::size_t phys = queue::detail::remap_slot_index(
-          static_cast<std::size_t>(t) & kMask, kLgSlab);
-      if (do_pf) {
-        s->slots.prefetch_write(phys);
-      }
-      s->slots.storage(phys).construct(*first);
-      s->slots.turn(phys).store(t + 1U, std::memory_order_release);
-      if (((t + 1U) & kMask) == 0U) [[unlikely]] {
-        advance_tail_slab(s, want_id + 1U);
-      }
+      cons_park_.notify_if_waiters();
+      return count;
     }
-    cons_park_.notify_if_waiters();
-    return count;
   }
 
   std::optional<T> try_pop() noexcept {
@@ -605,9 +609,10 @@ class UnboundedQueue {
   template <typename OutputIt>
   std::size_t
   try_pop_bulk(OutputIt out, std::size_t max_count = SIZE_MAX) noexcept(
-      std::is_nothrow_move_assignable_v<T>) {
+      noexcept(*out = std::declval<T&&>()) && noexcept(++out)) {
     return drain(
-        [&](T&& item) noexcept(std::is_nothrow_move_assignable_v<T>) {
+        [&](T&& item) noexcept(
+            noexcept(*out = std::move(item)) && noexcept(++out)) {
           *out = std::move(item);
           ++out;
         },
@@ -624,7 +629,7 @@ class UnboundedQueue {
         break;
       }
       ++count;
-      if (!queue::detail::invoke_drain_visitor(fn, std::move(*item))) {
+      if (!invoke_drain_visitor(fn, std::move(*item))) {
         break;
       }
     }
@@ -661,6 +666,29 @@ class UnboundedQueue {
   [[nodiscard]] bool empty() const noexcept { return size() == 0U; }
 
  private:
+  template <typename... NothrowArgs>
+  THETA_FORCE_INLINE void emplace_staged(NothrowArgs&&... args) {
+    Slab* s = tail_slab_.load(std::memory_order_acquire);
+    const std::uint64_t t =
+        kSingleProducer ? fetch_inc_sp(tail_)
+                        : tail_.fetch_add(1U, std::memory_order_relaxed);
+    const std::uint64_t want_id = t >> kLgSlab;
+    if (s->slab_id.load(std::memory_order_acquire) != want_id) [[unlikely]] {
+      s = find_or_create_slab(s, want_id);
+    }
+    const std::size_t phys =
+        remap_slot_index(static_cast<std::size_t>(t) & kMask, kLgSlab);
+    if (pf_gate_.should_prefetch()) {
+      s->slots.prefetch_write(phys);
+    }
+    s->slots.storage(phys).construct(std::forward<NothrowArgs>(args)...);
+    s->slots.turn(phys).store(t + 1U, std::memory_order_release);
+    cons_park_.notify_if_waiters();
+    if (((t + 1U) & kMask) == 0U) [[unlikely]] {
+      advance_tail_slab(s, want_id + 1U);
+    }
+  }
+
   static THETA_FORCE_INLINE std::uint64_t fetch_inc_sp(
       std::atomic<std::uint64_t>& v) noexcept {
     const std::uint64_t cur = v.load(std::memory_order_relaxed);
@@ -685,8 +713,8 @@ class UnboundedQueue {
         return std::nullopt;
       }
     }
-    const std::size_t phys = queue::detail::remap_slot_index(
-        static_cast<std::size_t>(c) & kMask, kLgSlab);
+    const std::size_t phys =
+        remap_slot_index(static_cast<std::size_t>(c) & kMask, kLgSlab);
     if (s->slots.turn(phys).load(std::memory_order_acquire) != c + 1U) {
       return std::nullopt;
     }
@@ -714,8 +742,8 @@ class UnboundedQueue {
           return std::nullopt;
         }
       }
-      const std::size_t phys = queue::detail::remap_slot_index(
-          static_cast<std::size_t>(c) & kMask, kLgSlab);
+      const std::size_t phys =
+          remap_slot_index(static_cast<std::size_t>(c) & kMask, kLgSlab);
       const std::uint64_t ready_tag =
           s->slots.turn(phys).load(std::memory_order_acquire);
       if (ready_tag == c + 1U) [[likely]] {
@@ -822,7 +850,7 @@ class UnboundedQueue {
     if (next_id <= latest_tail_id_.load(std::memory_order_acquire)) {
       return;
     }
-    const queue::detail::ColdSpinGuard g(pool_lock_);
+    const ColdSpinGuard g(pool_lock_);
     if (next_id > latest_tail_id_.load(std::memory_order_relaxed)) {
       tail_slab_.store(nxt, std::memory_order_release);
       latest_tail_id_.store(next_id, std::memory_order_release);
@@ -849,7 +877,8 @@ class UnboundedQueue {
     return nullptr;
   }
 
-  THETA_ALIGNED_NOINLINE void retire_full_slab(Slab* s, std::uint64_t slab_id) {
+  THETA_ALIGNED_NOINLINE void retire_full_slab(Slab* s,
+                                               std::uint64_t slab_id) noexcept {
     const std::uint32_t prev =
         s->retire_state.fetch_or(kFlagAllConsumed, std::memory_order_acq_rel);
     if ((prev | kFlagAllConsumed) != kFlagReadyToRecycle) {
@@ -884,7 +913,7 @@ class UnboundedQueue {
 
   Slab* pop_or_alloc_slab(std::uint64_t new_id) {
     {
-      const queue::detail::ColdSpinGuard g(pool_lock_);
+      const ColdSpinGuard g(pool_lock_);
       if (pool_count_ > 2U && pool_head_ != nullptr) {
         Slab* s = pool_head_;
         pool_head_ = s->pool_next;
@@ -903,7 +932,7 @@ class UnboundedQueue {
   }
 
   void push_pool(Slab* s) noexcept {
-    const queue::detail::ColdSpinGuard g(pool_lock_);
+    const ColdSpinGuard g(pool_lock_);
     s->pool_next = nullptr;
     if (pool_tail_ != nullptr) {
       pool_tail_->pool_next = s;
@@ -914,7 +943,7 @@ class UnboundedQueue {
     ++pool_count_;
   }
 
-  queue::detail::ContentionPrefetchGate pf_gate_;
+  ContentionPrefetchGate<Backend> pf_gate_;
 
   alignas(kHardwareDestructiveInterferenceSize) std::atomic<Slab*> head_slab_{
       nullptr};
@@ -925,16 +954,62 @@ class UnboundedQueue {
   std::atomic<std::uint64_t> tail_{0};
   std::atomic<std::uint64_t> latest_tail_id_{0};
 
-  alignas(kHardwareDestructiveInterferenceSize) queue::detail::ColdSpinLock
-      pool_lock_;
+  alignas(kHardwareDestructiveInterferenceSize) ColdSpinLock pool_lock_;
   Slab* pool_head_ THETA_QUEUE_GUARDED_BY(pool_lock_){nullptr};
   Slab* pool_tail_ THETA_QUEUE_GUARDED_BY(pool_lock_){nullptr};
   std::size_t pool_count_ THETA_QUEUE_GUARDED_BY(pool_lock_){0};
   std::atomic<Slab*> all_slabs_{nullptr};
 
-  alignas(kHardwareDestructiveInterferenceSize) queue::detail::AsymmetricParkLot
-      cons_park_;
+  alignas(kHardwareDestructiveInterferenceSize) ParkLot cons_park_;
 };
+
+}  // namespace queue::detail
+
+namespace arch::portable {
+
+template <QueueElement T, bool kSingleProducer = false,
+          bool kSingleConsumer = false, std::size_t kLgSlab = 9>
+using UnboundedQueue = ::theta::queue::detail::BasicUnboundedQueue<
+    ::theta::queue::detail::PortablePolicy, T, kSingleProducer, kSingleConsumer,
+    kLgSlab>;
+
+template <QueueElement T, std::size_t kLgSlab = 9>
+using USPSCQueue = UnboundedQueue<T, true, true, kLgSlab>;
+
+template <QueueElement T, std::size_t kLgSlab = 9>
+using UMPSCQueue = UnboundedQueue<T, false, true, kLgSlab>;
+
+template <QueueElement T, std::size_t kLgSlab = 9>
+using UMPMCQueue = UnboundedQueue<T, false, false, kLgSlab>;
+
+}  // namespace arch::portable
+
+#if THETA_QUEUE_HAS_LINUX_RSEQ_BACKEND
+namespace arch::linux_rseq {
+
+template <QueueElement T, bool kSingleProducer = false,
+          bool kSingleConsumer = false, std::size_t kLgSlab = 9>
+using UnboundedQueue = ::theta::queue::detail::BasicUnboundedQueue<
+    ::theta::queue::detail::LinuxRseqPolicy, T, kSingleProducer,
+    kSingleConsumer, kLgSlab>;
+
+template <QueueElement T, std::size_t kLgSlab = 9>
+using USPSCQueue = UnboundedQueue<T, true, true, kLgSlab>;
+
+template <QueueElement T, std::size_t kLgSlab = 9>
+using UMPSCQueue = UnboundedQueue<T, false, true, kLgSlab>;
+
+template <QueueElement T, std::size_t kLgSlab = 9>
+using UMPMCQueue = UnboundedQueue<T, false, false, kLgSlab>;
+
+}  // namespace arch::linux_rseq
+#endif
+
+template <QueueElement T, bool kSingleProducer = false,
+          bool kSingleConsumer = false, std::size_t kLgSlab = 9>
+using UnboundedQueue = ::theta::queue::detail::BasicUnboundedQueue<
+    ::theta::queue::detail::DefaultQueuePolicy, T, kSingleProducer,
+    kSingleConsumer, kLgSlab>;
 
 template <QueueElement T, std::size_t kLgSlab = 9>
 using USPSCQueue = UnboundedQueue<T, true, true, kLgSlab>;

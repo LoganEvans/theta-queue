@@ -21,9 +21,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <theta/queue.hpp>
 #include <thread>
@@ -37,21 +39,11 @@ namespace theta {
 namespace {
 
 // ============================================================================
-// Compile-time concept checks (`AtomType`, `ZeroableAtomType`, `QueueElement`)
+// Compile-time concept & constructor constraint checks
 // ============================================================================
 struct TooLarge {
   uint64_t a{0};
   uint64_t b{0};
-};
-
-struct NonZeroDefault {
-  uint64_t v{1};
-  constexpr explicit operator bool() const noexcept { return v != 0; }
-};
-
-struct TaggedPtr {
-  uintptr_t raw{0};
-  constexpr explicit operator bool() const noexcept { return raw != 0; }
 };
 
 struct Payload256 {
@@ -103,19 +95,6 @@ class TrackedMoveOnly {
   uint64_t val_;
 };
 
-static_assert(AtomType<uint64_t*>);
-static_assert(AtomType<uint64_t>);
-static_assert(AtomType<uint32_t>);
-static_assert(AtomType<TaggedPtr>);
-static_assert(!AtomType<TooLarge>);
-static_assert(!AtomType<std::string>);
-
-static_assert(ZeroableAtomType<uint64_t*>);
-static_assert(ZeroableAtomType<uint64_t>);
-static_assert(ZeroableAtomType<TaggedPtr>);
-static_assert(!ZeroableAtomType<NonZeroDefault>);
-static_assert(!ZeroableAtomType<TooLarge>);
-
 static_assert(QueueElement<uint64_t>);
 static_assert(QueueElement<TooLarge>);
 static_assert(QueueElement<Payload256>);
@@ -126,13 +105,36 @@ static_assert(QueueElement<TrackedMoveOnly>);
 static_assert(!QueueElement<const uint64_t>);
 static_assert(!QueueElement<uint64_t&>);
 
+// Static-capacity bounded queues must reject `QueueOpts` at compile time.
+static_assert(std::constructible_from<SPSCQueue<uint64_t>, QueueOpts>);
+static_assert(!std::constructible_from<SPSCQueue<uint64_t, 16>, QueueOpts>);
+static_assert(std::constructible_from<MPSCQueue<uint64_t>, QueueOpts>);
+static_assert(!std::constructible_from<MPSCQueue<uint64_t, 16>, QueueOpts>);
+static_assert(std::constructible_from<FastMPSCQueue<uint64_t>, QueueOpts>);
+static_assert(!std::constructible_from<FastMPSCQueue<uint64_t, 16>, QueueOpts>);
+static_assert(std::constructible_from<MPMCQueue<uint64_t>, QueueOpts>);
+static_assert(!std::constructible_from<MPMCQueue<uint64_t, 16>, QueueOpts>);
+static_assert(std::constructible_from<FastMPMCQueue<uint64_t>, QueueOpts>);
+static_assert(!std::constructible_from<FastMPMCQueue<uint64_t, 16>, QueueOpts>);
+static_assert(!std::constructible_from<arch::portable::SPSCQueue<uint64_t, 5>,
+                                       QueueOpts>);
+static_assert(!std::constructible_from<
+              arch::portable::FastMPMCQueue<uint64_t, 16>, QueueOpts>);
+
 // ============================================================================
 // Typed Single-Threaded FIFO + Wraparound Tests Across All Bounded Queues
 // ============================================================================
 template <typename Q>
 class BoundedFifoTests : public ::testing::Test {
  public:
-  static Q make_uut(QueueOpts opts = QueueOpts{}) { return Q{opts}; }
+  static Q make_uut(QueueOpts opts = QueueOpts{}) {
+    if constexpr (std::constructible_from<Q, QueueOpts>) {
+      return Q{opts};
+    } else {
+      (void)opts;
+      return Q{};
+    }
+  }
 };
 
 using AllBoundedQueueTypes =
@@ -218,7 +220,14 @@ TYPED_TEST(BoundedFifoTests, TryPushFullAndWraparound) {
 template <typename Q>
 class MpmcTryStressTests : public ::testing::Test {
  public:
-  static Q make_uut(QueueOpts opts = QueueOpts{}) { return Q{opts}; }
+  static Q make_uut(QueueOpts opts = QueueOpts{}) {
+    if constexpr (std::constructible_from<Q, QueueOpts>) {
+      return Q{opts};
+    } else {
+      (void)opts;
+      return Q{};
+    }
+  }
 };
 
 using MpmcQueueTypes =
@@ -282,7 +291,7 @@ TYPED_TEST(MpmcTryStressTests, MultithreadedTryStress) {
 TEST(SPSCQueueTest, MultithreadedExactFifoAndBlocking) {
   constexpr uint64_t kCount = arch::kTsanEnabled ? 40'000 : 200'000;
   SPSCQueue<uint64_t, 64> queue{};
-  EXPECT_EQ(queue.capacity(), 63U);
+  EXPECT_EQ(queue.capacity(), 64U);
 
   std::thread prod([&]() {
     for (uint64_t i = 0; i < kCount; ++i) {
@@ -830,7 +839,7 @@ TEST(MPMCQueueTest, PreemptionStormStress) {
 }
 
 // ============================================================================
-// 2-Tier `rseq` + 7-Slot CAM Overflow & Phase Migration Tests (> 7 Producers)
+// 2-Tier `rseq` + 15-Slot GPR SWAR CAM Overflow & Phase Migration Tests
 // ============================================================================
 TEST(FastRseqQueueTest, Overflow10ProducersAndPhaseMigration) {
   constexpr std::size_t kProducers = 10;
@@ -1037,9 +1046,8 @@ TEST(ConventionsAndPeerTest, MultiTuOdrAndTwoTierStateTransitions) {
   ASSERT_TRUE(fast_mpsc.try_push(99U));
   if constexpr (queue::detail::QueueTestPeer::uses_rseq_lanes<
                     FastMPSCQueue<uint64_t, 64>>()) {
-    EXPECT_EQ(queue::detail::QueueTestPeer::rseq_prod_biased(fast_mpsc), 1U);
-    EXPECT_EQ(queue::detail::QueueTestPeer::rseq_num_prod(fast_mpsc), 1U);
-    EXPECT_EQ(queue::detail::QueueTestPeer::rseq_overflow_ops(fast_mpsc), 0U);
+    EXPECT_EQ(queue::detail::QueueTestPeer::lane_num_prod(fast_mpsc), 1U);
+    EXPECT_EQ(queue::detail::QueueTestPeer::lane_overflow_ops(fast_mpsc), 0U);
   }
   EXPECT_EQ(fast_mpsc.try_pop(), 99U);
 }
@@ -1721,19 +1729,19 @@ TEST(ConventionsAndPeerTest, ParkFenceDisarmHysteresisAndReArmConservation) {
 }
 
 // ============================================================================
-// `theta::portable::` Suite Parity, Rich Payloads, >512 Thread Churn & Overflow
+// `theta::arch::portable::` Suite Parity, Rich Payloads, >512 Thread Churn
 // ============================================================================
 TEST(PortableQueueTest, FullSuiteParityBulkDrainAndRichPayloads) {
-  portable::SPSCQueue<uint64_t, 64> spsc{};
-  portable::MPSCQueue<uint64_t, 64> mpsc{};
-  portable::FastMPSCQueue<uint64_t, 64> fast_mpsc{};
-  portable::MPMCQueue<uint64_t, 64> mpmc{};
-  portable::FastMPMCQueue<uint64_t, 64> fast_mpmc{};
-  portable::USPSCQueue<uint64_t, 6> uspsc{};
-  portable::UMPSCQueue<uint64_t, 6> umpsc{};
-  portable::UMPMCQueue<uint64_t, 6> umpmc{};
+  arch::portable::SPSCQueue<uint64_t, 64> spsc{};
+  arch::portable::MPSCQueue<uint64_t, 64> mpsc{};
+  arch::portable::FastMPSCQueue<uint64_t, 64> fast_mpsc{};
+  arch::portable::MPMCQueue<uint64_t, 64> mpmc{};
+  arch::portable::FastMPMCQueue<uint64_t, 64> fast_mpmc{};
+  arch::portable::USPSCQueue<uint64_t, 6> uspsc{};
+  arch::portable::UMPSCQueue<uint64_t, 6> umpsc{};
+  arch::portable::UMPMCQueue<uint64_t, 6> umpmc{};
 
-  verify_bulk_and_drain(spsc, false);
+  verify_bulk_and_drain(spsc, true);
   verify_bulk_and_drain(mpsc, true);
   verify_bulk_and_drain(fast_mpsc, true);
   verify_bulk_and_drain(mpmc, true);
@@ -1744,8 +1752,8 @@ TEST(PortableQueueTest, FullSuiteParityBulkDrainAndRichPayloads) {
 
   std::atomic<int64_t> live{0};
   {
-    portable::FastMPSCQueue<TrackedMoveOnly, 32> rich_mpsc{};
-    portable::FastMPMCQueue<TrackedMoveOnly, 32> rich_mpmc{};
+    arch::portable::FastMPSCQueue<TrackedMoveOnly, 32> rich_mpsc{};
+    arch::portable::FastMPMCQueue<TrackedMoveOnly, 32> rich_mpmc{};
     for (uint64_t i = 1; i <= 20; ++i) {
       ASSERT_TRUE(rich_mpsc.try_emplace(&live, i));
       ASSERT_TRUE(rich_mpmc.try_emplace(&live, i * 10U));
@@ -1764,9 +1772,9 @@ TEST(PortableQueueTest, FullSuiteParityBulkDrainAndRichPayloads) {
 }
 
 TEST(PortableQueueTest, SequentialThreadChurnExceeding512SlotsReclaimsLane) {
-  using Peer = portable::detail::queue::PortableQueueTestPeer;
-  portable::FastMPSCQueue<uint64_t, 64> mpsc{};
-  portable::FastMPMCQueue<uint64_t, 64> mpmc{};
+  using Peer = queue::detail::QueueTestPeer;
+  arch::portable::FastMPSCQueue<uint64_t, 64> mpsc{};
+  arch::portable::FastMPMCQueue<uint64_t, 64> mpmc{};
 
   constexpr std::size_t kChurnThreads = arch::kTsanEnabled ? 160U : 600U;
   uint64_t expected_sum = 0U;
@@ -1786,10 +1794,10 @@ TEST(PortableQueueTest, SequentialThreadChurnExceeding512SlotsReclaimsLane) {
 
   EXPECT_EQ(mpsc_sum, expected_sum);
   EXPECT_EQ(mpmc_sum, expected_sum);
-  EXPECT_EQ(Peer::high_water_prod(mpsc), 1U);
-  EXPECT_EQ(Peer::high_water_prod(mpmc), 1U);
-  EXPECT_EQ(Peer::overflow_ops(mpsc), 0U);
-  EXPECT_EQ(Peer::overflow_ops(mpmc), 0U);
+  EXPECT_EQ(Peer::lane_high_water_prod(mpsc), 1U);
+  EXPECT_EQ(Peer::lane_high_water_prod(mpmc), 1U);
+  EXPECT_EQ(Peer::lane_overflow_ops(mpsc), 0U);
+  EXPECT_EQ(Peer::lane_overflow_ops(mpmc), 0U);
 }
 
 TEST(PortableQueueTest, Concurrent20ProducersOverflowAndBlockingConservation) {
@@ -1798,9 +1806,9 @@ TEST(PortableQueueTest, Concurrent20ProducersOverflowAndBlockingConservation) {
   constexpr uint64_t kTotal = kProducers * kPerProd;
   constexpr uint64_t kExpectedSum = (kTotal * (kTotal + 1U)) / 2U;
 
-  portable::FastMPSCQueue<uint64_t, 128> fast_mpsc{};
-  portable::FastMPMCQueue<uint64_t, 128> fast_mpmc{};
-  portable::MPMCQueue<uint64_t, 128> strict_mpmc{};
+  arch::portable::FastMPSCQueue<uint64_t, 128> fast_mpsc{};
+  arch::portable::FastMPMCQueue<uint64_t, 128> fast_mpmc{};
+  arch::portable::MPMCQueue<uint64_t, 128> strict_mpmc{};
 
   std::atomic<uint64_t> mpsc_sum{0};
   std::atomic<uint64_t> fast_mpmc_sum{0};
@@ -1863,6 +1871,635 @@ TEST(PortableQueueTest, Concurrent20ProducersOverflowAndBlockingConservation) {
   EXPECT_TRUE(fast_mpsc.empty());
   EXPECT_TRUE(fast_mpmc.empty());
   EXPECT_TRUE(strict_mpmc.empty());
+}
+
+// ============================================================================
+// Priority 1C: Exception Safety, Adversarial Capacities & Concurrency Matrix
+// ============================================================================
+struct ThrowingTracked {
+  static inline std::atomic<int64_t> live{0};
+  static inline int throw_after_copy{-1};
+  static inline int throw_after_multi_ctor{-1};
+  static inline int throw_after_move_assign{-1};
+
+  uint64_t val{0};
+  uint64_t tag{0};
+
+  static void reset_faults() noexcept {
+    throw_after_copy = -1;
+    throw_after_multi_ctor = -1;
+    throw_after_move_assign = -1;
+  }
+
+  explicit ThrowingTracked(uint64_t v = 0U) noexcept : val(v), tag(v ^ 0xA5U) {
+    live.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  ThrowingTracked(uint64_t v, bool allow) : val(v), tag(v ^ 0xA5U) {
+    if (!allow ||
+        (throw_after_multi_ctor >= 0 && throw_after_multi_ctor-- == 0)) {
+      throw std::runtime_error("multi-arg ctor failed");
+    }
+    live.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  ThrowingTracked(const ThrowingTracked& o) : val(o.val), tag(o.tag) {
+    if (throw_after_copy >= 0 && throw_after_copy-- == 0) {
+      throw std::runtime_error("copy failed");
+    }
+    live.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  ThrowingTracked& operator=(const ThrowingTracked&) = delete;
+
+  ThrowingTracked(ThrowingTracked&& o) noexcept
+      : val(std::exchange(o.val, UINT64_MAX)),
+        tag(std::exchange(o.tag, UINT64_MAX)) {
+    live.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  ThrowingTracked& operator=(ThrowingTracked&& o) {
+    if (throw_after_move_assign >= 0 && throw_after_move_assign-- == 0) {
+      throw std::runtime_error("move-assign failed");
+    }
+    val = std::exchange(o.val, UINT64_MAX);
+    tag = std::exchange(o.tag, UINT64_MAX);
+    return *this;
+  }
+
+  ~ThrowingTracked() noexcept { live.fetch_sub(1, std::memory_order_relaxed); }
+};
+static_assert(QueueElement<ThrowingTracked>);
+
+template <typename Q>
+void verify_exception_safety_on_queue() {
+  ThrowingTracked::reset_faults();
+  ThrowingTracked::live.store(0, std::memory_order_relaxed);
+
+  {
+    Q q;
+    const ThrowingTracked src{42U};
+
+    // 1. Throwing copy & throwing multi-arg emplace on empty queue.
+    ThrowingTracked::throw_after_copy = 0;
+    EXPECT_THROW((void)q.try_push(src), std::runtime_error);
+    ThrowingTracked::reset_faults();
+    EXPECT_THROW(q.emplace(77U, false), std::runtime_error);
+    EXPECT_TRUE(q.empty());
+
+    // 2. Subsequent pushes, wraparound, and throwing on non-empty/slab-edge.
+    for (uint64_t r = 0; r < 6; ++r) {
+      ASSERT_TRUE(q.try_push(ThrowingTracked{100U + r}));
+      ASSERT_TRUE(q.try_push(ThrowingTracked{200U + r}));
+      ThrowingTracked::throw_after_copy = 0;
+      EXPECT_THROW(q.push(src), std::runtime_error);
+      ThrowingTracked::reset_faults();
+
+      const auto p1 = q.try_pop();
+      const auto p2 = q.try_pop();
+      ASSERT_TRUE(p1.has_value());
+      ASSERT_TRUE(p2.has_value());
+      EXPECT_EQ(p1->val, 100U + r);
+      EXPECT_EQ(p2->val, 200U + r);
+    }
+
+    // 3. Throwing `try_push_bulk` at i == 0 and mid-batch (i == 2).
+    const std::array<ThrowingTracked, 4> batch{
+        ThrowingTracked{1U}, ThrowingTracked{2U}, ThrowingTracked{3U},
+        ThrowingTracked{4U}};
+    ThrowingTracked::throw_after_copy = 0;
+    EXPECT_THROW((void)q.try_push_bulk(std::span<const ThrowingTracked>{batch}),
+                 std::runtime_error);
+    ThrowingTracked::reset_faults();
+    EXPECT_TRUE(q.empty());
+
+    ThrowingTracked::throw_after_copy = 2;
+    EXPECT_THROW((void)q.try_push_bulk(std::span<const ThrowingTracked>{batch}),
+                 std::runtime_error);
+    ThrowingTracked::reset_faults();
+    const auto b0 = q.try_pop();
+    const auto b1 = q.try_pop();
+    ASSERT_TRUE(b0.has_value());
+    ASSERT_TRUE(b1.has_value());
+    EXPECT_EQ(b0->val, 1U);
+    EXPECT_EQ(b1->val, 2U);
+    EXPECT_FALSE(q.try_pop().has_value());
+
+    // 4. Throwing move-assignment in `try_pop(T&)`, `pop(T&)`, `try_pop_bulk`.
+    ASSERT_TRUE(q.try_push(ThrowingTracked{11U}));
+    ASSERT_TRUE(q.try_push(ThrowingTracked{22U}));
+    ASSERT_TRUE(q.try_push(ThrowingTracked{33U}));
+    ASSERT_TRUE(q.try_push(ThrowingTracked{44U}));
+
+    ThrowingTracked dst{0U};
+    ThrowingTracked::throw_after_move_assign = 0;
+    EXPECT_THROW((void)q.try_pop(dst), std::runtime_error);
+    ThrowingTracked::throw_after_move_assign = 0;
+    EXPECT_THROW(q.pop(dst), std::runtime_error);
+    std::array<ThrowingTracked, 2> out_arr{ThrowingTracked{0U},
+                                           ThrowingTracked{0U}};
+    ThrowingTracked::throw_after_move_assign = 1;
+    EXPECT_THROW((void)q.try_pop_bulk(out_arr.data(), 2U), std::runtime_error);
+    ThrowingTracked::reset_faults();
+    EXPECT_EQ(out_arr[0].val, 33U);
+    EXPECT_TRUE(q.empty());
+
+    // 5. Throwing `drain()` visitors (`void` and `bool`) on first, middle,
+    // last.
+    for (const std::size_t fail_idx : {1UZ, 2UZ, 3UZ}) {
+      q.push(ThrowingTracked{10U});
+      q.push(ThrowingTracked{20U});
+      q.push(ThrowingTracked{30U});
+      std::size_t calls = 0U;
+      EXPECT_THROW((void)q.drain([&](ThrowingTracked&&) {
+        if (++calls == fail_idx) {
+          throw std::runtime_error("void drain failed");
+        }
+      }),
+                   std::runtime_error);
+      for (std::size_t rem = fail_idx; rem < 3U; ++rem) {
+        const auto v = q.try_pop();
+        ASSERT_TRUE(v.has_value());
+        EXPECT_EQ(v->val, (rem + 1U) * 10U);
+      }
+      EXPECT_TRUE(q.empty());
+    }
+
+    q.push(ThrowingTracked{50U});
+    q.push(ThrowingTracked{60U});
+    q.push(ThrowingTracked{70U});
+    std::size_t bool_calls = 0U;
+    EXPECT_THROW((void)q.drain([&](ThrowingTracked&&) -> bool {
+      if (++bool_calls == 2U) {
+        throw std::runtime_error("bool drain failed");
+      }
+      return true;
+    }),
+                 std::runtime_error);
+    const auto rem_last = q.try_pop();
+    ASSERT_TRUE(rem_last.has_value());
+    EXPECT_EQ(rem_last->val, 70U);
+    EXPECT_TRUE(q.empty());
+
+    // Leave 2 items queued to verify destructor cleanup after prior exceptions.
+    q.push(ThrowingTracked{901U});
+    q.push(ThrowingTracked{902U});
+  }
+
+  ThrowingTracked::reset_faults();
+  EXPECT_EQ(ThrowingTracked::live.load(std::memory_order_acquire), 0);
+}
+
+TEST(AuditReproducerTest, ThrowingCopyAndDrainExceptionSafetyMatrix) {
+  // Exact Audit Reproducer #2 (`USPSCQueue<TrackedMoveOnly, 3>`):
+  {
+    std::atomic<int64_t> live{0};
+    {
+      USPSCQueue<TrackedMoveOnly, 3> q;
+      q.emplace(&live, 10U);
+      q.emplace(&live, 20U);
+      q.emplace(&live, 30U);
+      std::size_t calls = 0;
+      EXPECT_THROW((void)q.drain([&](TrackedMoveOnly&&) {
+        if (++calls == 2U) {
+          throw std::runtime_error("visitor failed");
+        }
+      }),
+                   std::runtime_error);
+      const auto rem = q.try_pop();
+      ASSERT_TRUE(rem.has_value());
+      EXPECT_EQ(rem->value(), 30U);
+    }
+    EXPECT_EQ(live.load(), 0);
+  }
+
+  // Full matrix across `theta::*` / `theta::arch::linux_rseq::*`:
+  verify_exception_safety_on_queue<SPSCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<MPSCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<FastMPSCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<MPMCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<FastMPMCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<USPSCQueue<ThrowingTracked, 2>>();
+  verify_exception_safety_on_queue<UMPSCQueue<ThrowingTracked, 2>>();
+  verify_exception_safety_on_queue<UMPMCQueue<ThrowingTracked, 2>>();
+
+  // Full matrix across `theta::arch::portable::*`:
+  verify_exception_safety_on_queue<
+      arch::portable::SPSCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<
+      arch::portable::MPSCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<
+      arch::portable::FastMPSCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<
+      arch::portable::MPMCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<
+      arch::portable::FastMPMCQueue<ThrowingTracked, 8>>();
+  verify_exception_safety_on_queue<
+      arch::portable::USPSCQueue<ThrowingTracked, 2>>();
+  verify_exception_safety_on_queue<
+      arch::portable::UMPSCQueue<ThrowingTracked, 2>>();
+  verify_exception_safety_on_queue<
+      arch::portable::UMPMCQueue<ThrowingTracked, 2>>();
+
+  // Word-mode (`<= 8B` trivial) throwing `drain()` & throwing `OutputIt` check:
+  auto verify_word_drain_throw = [](auto& wq) {
+    for (uint64_t i = 1; i <= 5; ++i) {
+      ASSERT_TRUE(wq.try_push(i * 10U));
+    }
+    std::size_t seen = 0U;
+    EXPECT_THROW((void)wq.drain([&](uint64_t) {
+      if (++seen == 3U) {
+        throw std::runtime_error("word visitor failed");
+      }
+    }),
+                 std::runtime_error);
+    EXPECT_EQ(wq.try_pop(), 40U);
+    EXPECT_EQ(wq.try_pop(), 50U);
+    EXPECT_EQ(wq.try_pop(), std::nullopt);
+  };
+  FastMPSCQueue<uint64_t, 8> w_fmpsc;
+  FastMPMCQueue<uint64_t, 8> w_fmpmc;
+  arch::portable::FastMPSCQueue<uint64_t, 8> pw_fmpsc;
+  arch::portable::FastMPMCQueue<uint64_t, 8> pw_fmpmc;
+  verify_word_drain_throw(w_fmpsc);
+  verify_word_drain_throw(w_fmpmc);
+  verify_word_drain_throw(pw_fmpsc);
+  verify_word_drain_throw(pw_fmpmc);
+}
+
+TEST(AuditReproducerTest, SPSCExactCapacityAndMinimumCapacities) {
+  auto verify_exact_spsc = [](auto&& q, std::size_t expected_cap) {
+    ASSERT_EQ(q.capacity(), expected_cap);
+    for (std::size_t lap = 0; lap < 8U; ++lap) {
+      for (std::size_t i = 0; i < expected_cap; ++i) {
+        ASSERT_TRUE(q.try_push(static_cast<uint64_t>(lap * 100U + i)));
+      }
+      EXPECT_EQ(q.size(), expected_cap);
+      EXPECT_FALSE(q.try_push(9999U));
+      for (std::size_t i = 0; i < expected_cap; ++i) {
+        ASSERT_EQ(q.try_pop(), static_cast<uint64_t>(lap * 100U + i));
+      }
+      EXPECT_TRUE(q.empty());
+    }
+  };
+
+  verify_exact_spsc(SPSCQueue<uint64_t, 1>{}, 1U);
+  verify_exact_spsc(SPSCQueue<uint64_t, 2>{}, 2U);
+  verify_exact_spsc(SPSCQueue<uint64_t, 5>{}, 5U);
+  verify_exact_spsc(SPSCQueue<uint64_t, 64>{}, 64U);
+  verify_exact_spsc(SPSCQueue<uint64_t>{QueueOpts{}.set_max_size(1)}, 1U);
+  verify_exact_spsc(SPSCQueue<uint64_t>{QueueOpts{}.set_max_size(5)}, 5U);
+  verify_exact_spsc(SPSCQueue<uint64_t>{QueueOpts{}.set_max_size(64)}, 64U);
+  verify_exact_spsc(arch::portable::SPSCQueue<uint64_t, 1>{}, 1U);
+  verify_exact_spsc(arch::portable::SPSCQueue<uint64_t, 5>{}, 5U);
+  verify_exact_spsc(arch::portable::SPSCQueue<uint64_t, 64>{}, 64U);
+
+  // Concurrent multithreaded wraparound & blocking park/wake at capacities 1, 2
+  // and `kLgSlab = 2` across bounded & unbounded queues.
+  auto verify_tiny_mpmc = [](auto&& q) {
+    constexpr uint64_t kPerProd = arch::kTsanEnabled ? 300U : 1'500U;
+    std::atomic<uint64_t> prod_sum{0};
+    std::atomic<uint64_t> cons_sum{0};
+    std::thread p0([&] {
+      uint64_t s = 0;
+      for (uint64_t i = 1; i <= kPerProd; ++i) {
+        q.push(i);
+        s += i;
+      }
+      prod_sum.fetch_add(s, std::memory_order_relaxed);
+    });
+    std::thread p1([&] {
+      uint64_t s = 0;
+      for (uint64_t i = 1; i <= kPerProd; ++i) {
+        const uint64_t v = 10'000U + i;
+        q.push(v);
+        s += v;
+      }
+      prod_sum.fetch_add(s, std::memory_order_relaxed);
+    });
+    std::thread c0([&] {
+      uint64_t s = 0;
+      for (uint64_t i = 0; i < kPerProd; ++i) {
+        s += q.pop();
+      }
+      cons_sum.fetch_add(s, std::memory_order_relaxed);
+    });
+    std::thread c1([&] {
+      uint64_t s = 0;
+      for (uint64_t i = 0; i < kPerProd; ++i) {
+        s += q.pop();
+      }
+      cons_sum.fetch_add(s, std::memory_order_relaxed);
+    });
+    p0.join();
+    p1.join();
+    c0.join();
+    c1.join();
+    EXPECT_EQ(cons_sum.load(), prod_sum.load());
+    EXPECT_TRUE(q.empty());
+  };
+
+  verify_tiny_mpmc(MPMCQueue<uint64_t, 1>{});
+  verify_tiny_mpmc(MPMCQueue<uint64_t, 2>{});
+  verify_tiny_mpmc(MPMCQueue<uint64_t>{QueueOpts{}.set_max_size(0)});
+  verify_tiny_mpmc(MPMCQueue<uint64_t>{QueueOpts{}.set_max_size(1)});
+  verify_tiny_mpmc(MPMCQueue<uint64_t>{QueueOpts{}.set_max_size(2)});
+  verify_tiny_mpmc(FastMPMCQueue<uint64_t, 1>{});
+  verify_tiny_mpmc(FastMPMCQueue<uint64_t, 2>{});
+  verify_tiny_mpmc(UMPMCQueue<uint64_t, 2>{});
+  verify_tiny_mpmc(arch::portable::MPMCQueue<uint64_t, 1>{});
+  verify_tiny_mpmc(arch::portable::FastMPMCQueue<uint64_t, 1>{});
+  verify_tiny_mpmc(arch::portable::UMPMCQueue<uint64_t, 2>{});
+}
+
+TEST(AuditReproducerTest, AllocOverflowMustThrowBadAllocNotZeroByteBuffer) {
+  EXPECT_THROW(
+      {
+        SPSCQueue<Payload256> q(
+            QueueOpts{}.set_max_size((std::size_t{1} << 56) - 1U));
+        (void)q;
+      },
+      std::bad_alloc);
+  EXPECT_THROW(
+      {
+        MPMCQueue<uint64_t> q(QueueOpts{}.set_max_size(SIZE_MAX));
+        (void)q;
+      },
+      std::bad_alloc);
+  EXPECT_THROW(
+      {
+        MPSCQueue<uint64_t> q(QueueOpts{}.set_max_size((SIZE_MAX >> 1U) + 2U));
+        (void)q;
+      },
+      std::bad_alloc);
+  EXPECT_THROW(
+      {
+        FastMPMCQueue<Payload256> q(
+            QueueOpts{}.set_max_size((std::size_t{1} << 56) - 1U));
+        (void)q;
+      },
+      std::bad_alloc);
+#if !THETA_QUEUE_SANITIZED
+  EXPECT_THROW(
+      {
+        FastMPMCQueue<Payload256> q(
+            QueueOpts{}.set_max_size(std::size_t{1} << 53));
+        (void)q;
+      },
+      std::bad_alloc);
+#endif
+  EXPECT_THROW(
+      {
+        arch::portable::FastMPSCQueue<Payload256> q(
+            QueueOpts{}.set_max_size(std::size_t{1} << 53));
+        (void)q;
+      },
+      std::bad_alloc);
+  EXPECT_THROW((void)MPSCQueue<uint64_t>::next_pow_2(SIZE_MAX), std::bad_alloc);
+}
+
+template <typename Q>
+void verify_flood_promotion_no_starvation() {
+  using queue::detail::QueueTestPeer;
+  Q q;
+
+  {
+    std::thread c1([&] { EXPECT_GE(q.pop(), 1U); });
+    std::thread c2([&] { EXPECT_GE(q.pop(), 1U); });
+    while (!QueueTestPeer::mpmc_cons_work_conserving(q)) {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    q.push(1U);
+    q.push(2U);
+    c1.join();
+    c2.join();
+  }
+  for (uint64_t i = 0; i < 6; ++i) {
+    ASSERT_TRUE(q.try_push(i));
+    ASSERT_TRUE(q.try_pop().has_value());
+  }
+  ASSERT_TRUE(QueueTestPeer::mpmc_cons_work_conserving(q));
+
+  std::atomic<bool> victim_got{false};
+  std::thread victim([&] {
+    (void)q.pop();
+    victim_got.store(true, std::memory_order_release);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  const std::array<uint64_t, 9> burst{1, 2, 3, 4, 5, 6, 7, 8, 9};
+  ASSERT_EQ(q.try_push_bulk(std::span<const uint64_t>{burst}), 9U);
+  (void)q.pop();  // Pops pos == 8 with pos + 8 == 16 ready -> work_conserving=0
+  (void)q.drain([](uint64_t) {});
+
+  ASSERT_FALSE(QueueTestPeer::mpmc_cons_work_conserving(q));
+
+  std::atomic<bool> stop_greedy{false};
+  std::atomic<uint64_t> greedy_popped{0};
+  std::thread greedy([&] {
+    while (!stop_greedy.load(std::memory_order_acquire)) {
+      const uint64_t v = q.pop();
+      if (v == UINT64_MAX) {
+        break;
+      }
+      greedy_popped.fetch_add(1U, std::memory_order_relaxed);
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+  for (uint64_t i = 0; i < 50; ++i) {
+    q.push(100U + i);
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+
+  const bool victim_unblocked = victim_got.load(std::memory_order_acquire);
+  stop_greedy.store(true, std::memory_order_release);
+  q.push(UINT64_MAX);
+  q.push(UINT64_MAX);
+  greedy.join();
+  victim.join();
+  while (q.try_pop().has_value()) {
+  }
+
+  EXPECT_TRUE(victim_unblocked)
+      << "Victim consumer trapped in wait_unclaimed was starved while greedy "
+         "popped "
+      << greedy_popped.load();
+}
+
+TEST(AuditReproducerTest, WorkConservingFloodPromotionStarvesUnclaimedWaiter) {
+  verify_flood_promotion_no_starvation<MPMCQueue<uint64_t, 32>>();
+  verify_flood_promotion_no_starvation<
+      arch::portable::MPMCQueue<uint64_t, 32>>();
+#if THETA_QUEUE_HAS_LINUX_RSEQ_BACKEND
+  verify_flood_promotion_no_starvation<
+      arch::linux_rseq::MPMCQueue<uint64_t, 32>>();
+#endif
+
+  // Verify `try_push_bulk(..., 1)` wakes an unclaimed sleeper even when a prior
+  // item sits at `head_` (`base_ticket != head_`).
+  {
+    using queue::detail::QueueTestPeer;
+    MPMCQueue<uint64_t, 32> q;
+    {
+      std::thread c1([&] { (void)q.pop(); });
+      std::thread c2([&] { (void)q.pop(); });
+      while (!QueueTestPeer::mpmc_cons_work_conserving(q)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+      q.push(1U);
+      q.push(2U);
+      c1.join();
+      c2.join();
+    }
+    std::atomic<uint64_t> sum{0};
+    std::thread s1([&] { sum.fetch_add(q.pop(), std::memory_order_relaxed); });
+    std::thread s2([&] { sum.fetch_add(q.pop(), std::memory_order_relaxed); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    const std::array<uint64_t, 1> item1{10U};
+    const std::array<uint64_t, 1> item2{20U};
+    ASSERT_EQ(q.try_push_bulk(std::span<const uint64_t>{item1}), 1U);
+    ASSERT_EQ(q.try_push_bulk(std::span<const uint64_t>{item2}), 1U);
+    s1.join();
+    s2.join();
+    EXPECT_EQ(sum.load(), 30U);
+  }
+}
+
+TEST(AuditReproducerTest,
+     PerProducerCapacityInvariantsMultiQueueTlsAndTokenWrapStress) {
+  using Peer = queue::detail::QueueTestPeer;
+
+  // 1. `capacity()` vs `max_capacity()` vs `size()` vs `num_items` consistency.
+  auto verify_per_producer_contract = [](auto& fq) {
+    EXPECT_EQ(fq.capacity(), 8U);
+    EXPECT_EQ(fq.per_lane_capacity(), 8U);
+    EXPECT_GE(fq.max_capacity(), 8U);
+
+    std::barrier lane_ready(2);
+    std::barrier check_done(2);
+    std::thread helper([&] {
+      for (uint64_t i = 1; i <= 8U; ++i) {
+        EXPECT_TRUE(fq.try_push(i));
+      }
+      lane_ready.arrive_and_wait();
+      check_done.arrive_and_wait();
+    });
+
+    lane_ready.arrive_and_wait();
+    std::size_t reported = 0U;
+    for (uint64_t i = 101U; i <= 108U; ++i) {
+      if (fq.try_push(i, &reported)) {
+        EXPECT_GE(reported, 1U);
+        EXPECT_LE(reported, fq.max_capacity());
+      }
+    }
+    const std::size_t cur_sz = fq.size();
+    EXPECT_LE(cur_sz, fq.max_capacity());
+    EXPECT_FALSE(fq.try_push(999U, &reported));
+    EXPECT_GE(reported, fq.capacity());
+    EXPECT_GE(reported, cur_sz);
+    EXPECT_LE(reported, fq.max_capacity());
+    check_done.arrive_and_wait();
+    helper.join();
+    (void)fq.drain([](uint64_t) {});
+    EXPECT_TRUE(fq.empty());
+  };
+
+  FastMPSCQueue<uint64_t, 8> fmpsc_c;
+  arch::portable::FastMPSCQueue<uint64_t, 8> p_fmpsc_c;
+  verify_per_producer_contract(fmpsc_c);
+  verify_per_producer_contract(p_fmpsc_c);
+
+  // 2. Same-thread alternating across `q1` and `q2` with inverted lane indices
+  //    (`sm1 = 0` on `q1`, `sm1 = 1` on `q2`).
+  auto verify_inverted_lane_interleaving = [](auto& q1, auto& q2) {
+    // Seed `q2` lane 0 from a separate thread so the main thread gets lane 0 on
+    // `q1` and lane 1 on `q2`.
+    std::barrier seeded(2);
+    std::barrier finish_seed(2);
+    std::thread holder([&] {
+      EXPECT_TRUE(q2.try_push(777U));
+      (void)q2.try_pop();
+      seeded.arrive_and_wait();
+      finish_seed.arrive_and_wait();
+    });
+    seeded.arrive_and_wait();
+
+    constexpr uint64_t kIters = arch::kTsanEnabled ? 2'000U : 20'000U;
+    for (uint64_t i = 1U; i <= kIters; ++i) {
+      ASSERT_TRUE(q1.try_push(i));
+      ASSERT_TRUE(q2.try_push(i * 2U));
+      ASSERT_EQ(q1.try_pop(), i);
+      ASSERT_EQ(q2.try_pop(), i * 2U);
+    }
+    finish_seed.arrive_and_wait();
+    holder.join();
+    EXPECT_EQ(Peer::lane_overflow_ops(q1), 0U);
+    EXPECT_EQ(Peer::lane_overflow_ops(q2), 0U);
+  };
+
+  FastMPSCQueue<uint64_t, 64> r_q1;
+  FastMPSCQueue<uint64_t, 64> r_q2;
+  FastMPMCQueue<uint64_t, 64> r_mq1;
+  FastMPMCQueue<uint64_t, 64> r_mq2;
+  arch::portable::FastMPSCQueue<uint64_t, 64> p_q1;
+  arch::portable::FastMPSCQueue<uint64_t, 64> p_q2;
+  arch::portable::FastMPMCQueue<uint64_t, 64> p_mq1;
+  arch::portable::FastMPMCQueue<uint64_t, 64> p_mq2;
+  verify_inverted_lane_interleaving(r_q1, r_q2);
+  verify_inverted_lane_interleaving(r_mq1, r_mq2);
+  verify_inverted_lane_interleaving(p_q1, p_q2);
+  verify_inverted_lane_interleaving(p_mq1, p_mq2);
+
+  // 3. Portable 63+ thread-lifecycle concurrent lane reclamation stress test:
+  //    fill all 15 lanes, then concurrently spawn > 130 short-lived threads
+  //    reclaiming lanes against active producers & consumers.
+  {
+    arch::portable::FastMPMCQueue<uint64_t, 64> pq;
+    constexpr std::size_t kRounds = arch::kTsanEnabled ? 70U : 150U;
+    std::atomic<bool> stop_cons{false};
+    std::atomic<uint64_t> cons_sum{0};
+    std::atomic<uint64_t> prod_sum{0};
+
+    std::thread consumer([&] {
+      uint64_t acc = 0U;
+      while (!stop_cons.load(std::memory_order_acquire) || !pq.empty()) {
+        if (auto v = pq.try_pop(); v.has_value()) {
+          acc += *v;
+        } else {
+          std::this_thread::yield();
+        }
+      }
+      cons_sum.store(acc, std::memory_order_release);
+    });
+
+    for (std::size_t r = 1U; r <= kRounds; ++r) {
+      std::thread t1([&, r] {
+        for (uint64_t k = 1U; k <= 16U; ++k) {
+          const uint64_t v = r * 100U + k;
+          pq.push(v);
+          prod_sum.fetch_add(v, std::memory_order_relaxed);
+        }
+      });
+      std::thread t2([&, r] {
+        for (uint64_t k = 17U; k <= 32U; ++k) {
+          const uint64_t v = r * 100U + k;
+          pq.push(v);
+          prod_sum.fetch_add(v, std::memory_order_relaxed);
+        }
+      });
+      t1.join();
+      t2.join();
+    }
+
+    stop_cons.store(true, std::memory_order_release);
+    consumer.join();
+    while (auto rem = pq.try_pop()) {
+      cons_sum.fetch_add(*rem, std::memory_order_relaxed);
+    }
+    EXPECT_EQ(cons_sum.load(), prod_sum.load());
+  }
 }
 
 }  // namespace

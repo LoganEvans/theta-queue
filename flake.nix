@@ -22,10 +22,30 @@
         pname = "theta-queue";
         packageFn = ./package.nix;
         treefmtModule = ./treefmt.nix;
+        extraPackageArgs = {
+          withTests = true;
+          withBenchmarks = true;
+        };
       };
     in
     base
     // {
+      packages = builtins.mapAttrs (
+        system: pkgsSet:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          prodPkg = pkgs.callPackage ./package.nix {
+            src = self;
+            theta-cmake = theta-utils.packages.${system}.cmake;
+          };
+        in
+        pkgsSet
+        // {
+          theta-queue = prodPkg;
+          default = prodPkg;
+        }
+      ) base.packages;
+
       devShells = builtins.mapAttrs (
         system: shells:
         let

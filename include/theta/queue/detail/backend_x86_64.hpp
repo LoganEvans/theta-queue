@@ -26,7 +26,7 @@ static_assert(
 #endif
 #endif
 
-struct ArchBackend {
+struct ArchAsmBackend {
   static constexpr bool kHasRseqLanes =
       (THETA_HAS_LINUX_RSEQ != 0) && (THETA_QUEUE_SANITIZED == 0);
 
@@ -135,68 +135,6 @@ struct ArchBackend {
     return -1;
   }
 
-  static THETA_ALIGNED_NOINLINE RseqPushResult
-  try_push_word_rseq_slow(RseqLaneCore& core, AsymmetricParkLot& cons_park,
-                          std::uint64_t val, int initial_rc) noexcept {
-    if (initial_rc == 0) {
-      const std::uint32_t sm1 = get_rseq_prod_slot_m1();
-      const int st = core.refresh_push_state_slow(sm1);
-      if (st == 0) {
-        return RseqPushResult::Full;
-      }
-      if (st > 0) {
-        const int rc = try_push_word_once(core, sm1, val);
-        if (rc > 0) {
-          cons_park.notify_if_waiters();
-          return RseqPushResult::Pushed;
-        }
-        if (rc == 0) {
-          return RseqPushResult::Full;
-        }
-      }
-    }
-    for (int tries = 0; tries < 4; ++tries) {
-      const int resolved = core.resolve_or_assign_prod_slot_slow();
-      if (resolved < 0) {
-        return RseqPushResult::Overflow;
-      }
-      const auto sm1 = static_cast<std::uint32_t>(resolved);
-      int rc = try_push_word_once(core, sm1, val);
-      if (rc > 0) {
-        cons_park.notify_if_waiters();
-        return RseqPushResult::Pushed;
-      }
-      if (rc == 0) {
-        const int st = core.refresh_push_state_slow(sm1);
-        if (st == 0) {
-          return RseqPushResult::Full;
-        }
-        if (st > 0) {
-          rc = try_push_word_once(core, sm1, val);
-          if (rc > 0) {
-            cons_park.notify_if_waiters();
-            return RseqPushResult::Pushed;
-          }
-          if (rc == 0) {
-            return RseqPushResult::Full;
-          }
-        }
-      }
-    }
-    return RseqPushResult::Overflow;
-  }
-
-  static THETA_FORCE_INLINE RseqPushResult
-  try_push_word_rseq(RseqLaneCore& core, AsymmetricParkLot& cons_park,
-                     std::uint64_t val) noexcept {
-    const int rc = try_push_word_once(core, get_rseq_prod_slot_m1(), val);
-    if (rc > 0) [[likely]] {
-      cons_park.notify_if_waiters();
-      return RseqPushResult::Pushed;
-    }
-    return try_push_word_rseq_slow(core, cons_park, val, rc);
-  }
-
   [[nodiscard]] static THETA_FORCE_INLINE int try_pop_word_mc_once(
       RseqLaneCore& core, std::uint32_t sm1, std::uint64_t& val_out) noexcept {
     const std::ptrdiff_t rseq_off = __rseq_offset;
@@ -262,58 +200,6 @@ struct ArchBackend {
     return -2;
   }
 
-  static THETA_ALIGNED_NOINLINE WordHomePopResult try_pop_word_mc_miss_slow(
-      RseqLaneCore& core, AsymmetricParkLot& prod_park) noexcept {
-    for (int tries = 0; tries < 3; ++tries) {
-      const int resolved = core.resolve_or_assign_cons_slot_slow();
-      if (resolved < 0) {
-        return {0U, -1};
-      }
-      const auto sm1 = static_cast<std::uint32_t>(resolved);
-      std::uint64_t val = 0;
-      const int rc = try_pop_word_mc_once(core, sm1, val);
-      if (rc > 0) {
-        prod_park.notify_if_waiters();
-        return {val, 1};
-      }
-      if (rc == 0) {
-        if (sm1 == 0U &&
-            core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
-            core.overflow_ops.load(std::memory_order_acquire) == 0U) {
-          return {0U, 0};
-        }
-        return {0U, -1};
-      }
-      if (rc == -2) {
-        return try_pop_word_mc_shared_lane(core, sm1, prod_park);
-      }
-    }
-    return {0U, -1};
-  }
-
-  static THETA_FORCE_INLINE WordHomePopResult try_pop_word_mc_home_rseq(
-      RseqLaneCore& core, AsymmetricParkLot& prod_park) noexcept {
-    const std::uint32_t sm1 = get_rseq_cons_slot_m1();
-    std::uint64_t val = 0;
-    const int rc = try_pop_word_mc_once(core, sm1, val);
-    if (rc > 0) [[likely]] {
-      prod_park.notify_if_waiters();
-      return {val, 1};
-    }
-    if (rc == 0) {
-      if (sm1 == 0U &&
-          core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
-          core.overflow_ops.load(std::memory_order_acquire) == 0U) [[likely]] {
-        return {0U, 0};
-      }
-      return {0U, -1};
-    }
-    if (rc == -2) {
-      return try_pop_word_mc_shared_lane(core, sm1, prod_park);
-    }
-    return try_pop_word_mc_miss_slow(core, prod_park);
-  }
-
   [[nodiscard]] static THETA_FORCE_INLINE RichSlotClaim
   try_reserve_rich_once(RseqLaneCore& core, std::uint32_t sm1) noexcept {
     const std::ptrdiff_t rseq_off = __rseq_offset;
@@ -368,35 +254,6 @@ struct ArchBackend {
     return {0U, -1};
   miss_rich_push:
     return {0U, -3};
-  }
-
-  static THETA_ALIGNED_NOINLINE RichSlotClaim
-  try_reserve_rich_slot_rseq_slow(RseqLaneCore& core) noexcept {
-    for (int tries = 0; tries < 4; ++tries) {
-      const int resolved = core.resolve_or_assign_prod_slot_slow();
-      if (resolved < 0) {
-        return {0U, -2};
-      }
-      const RichSlotClaim claim =
-          try_reserve_rich_once(core, static_cast<std::uint32_t>(resolved));
-      if (claim.lane >= -1) {
-        return claim;
-      }
-    }
-    return {0U, -2};
-  }
-
-  static THETA_FORCE_INLINE RichSlotClaim
-  try_reserve_rich_slot_rseq(RseqLaneCore& core) noexcept {
-    const RichSlotClaim claim =
-        try_reserve_rich_once(core, get_rseq_prod_slot_m1());
-    if (claim.lane >= 0) [[likely]] {
-      return claim;
-    }
-    if (claim.lane == -1) {
-      return claim;
-    }
-    return try_reserve_rich_slot_rseq_slow(core);
   }
 
   [[nodiscard]] static THETA_FORCE_INLINE RichSlotClaim
@@ -455,75 +312,6 @@ struct ArchBackend {
   miss_rich_pop:
     return {0U, -2};
   shared_rich_pop:
-    return {0U, -3};
-  }
-
-  static THETA_ALIGNED_NOINLINE RichSlotClaim
-  try_claim_rich_pop_mc_miss_slow(RseqLaneCore& core) noexcept {
-    for (int tries = 0; tries < 3; ++tries) {
-      const int resolved = core.resolve_or_assign_cons_slot_slow();
-      if (resolved < 0) {
-        return {0U, -3};
-      }
-      const auto sm1 = static_cast<std::uint32_t>(resolved);
-      const RichSlotClaim claim = try_claim_rich_pop_mc_once(core, sm1);
-      if (claim.lane >= 0) {
-        return claim;
-      }
-      if (claim.lane == -1) {
-        if (sm1 == 0U &&
-            core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
-            core.overflow_ops.load(std::memory_order_acquire) == 0U) {
-          return {0U, -1};
-        }
-        return {0U, -3};
-      }
-      if (claim.lane == -3) {
-        return try_claim_rich_mc_shared_lane(core, sm1);
-      }
-    }
-    return {0U, -3};
-  }
-
-  static THETA_FORCE_INLINE RichSlotClaim
-  try_claim_rich_pop_mc_home_rseq(RseqLaneCore& core) noexcept {
-    const std::uint32_t sm1 = get_rseq_cons_slot_m1();
-    const RichSlotClaim claim = try_claim_rich_pop_mc_once(core, sm1);
-    if (claim.lane >= 0) [[likely]] {
-      return claim;
-    }
-    if (claim.lane == -1) {
-      if (sm1 == 0U &&
-          core.high_water_prod.load(std::memory_order_acquire) <= 1U &&
-          core.overflow_ops.load(std::memory_order_acquire) == 0U) [[likely]] {
-        return {0U, -1};
-      }
-      return {0U, -3};
-    }
-    if (claim.lane == -3) {
-      return try_claim_rich_mc_shared_lane(core, sm1);
-    }
-    return try_claim_rich_pop_mc_miss_slow(core);
-  }
-#else
-  static RseqPushResult try_push_word_rseq(RseqLaneCore& /*core*/,
-                                           AsymmetricParkLot& /*cons_park*/,
-                                           std::uint64_t /*val*/) noexcept {
-    return RseqPushResult::Overflow;
-  }
-
-  static WordHomePopResult try_pop_word_mc_home_rseq(
-      RseqLaneCore& /*core*/, AsymmetricParkLot& /*prod_park*/) noexcept {
-    return {0U, -1};
-  }
-
-  static RichSlotClaim try_reserve_rich_slot_rseq(
-      RseqLaneCore& /*core*/) noexcept {
-    return {0U, -2};
-  }
-
-  static RichSlotClaim try_claim_rich_pop_mc_home_rseq(
-      RseqLaneCore& /*core*/) noexcept {
     return {0U, -3};
   }
 #endif
