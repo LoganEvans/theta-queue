@@ -56,6 +56,63 @@ struct QueueTestPeer {
     return q.cons_park_.is_work_conserving();
   }
 
+  template <typename Q>
+  [[nodiscard]] static auto* unbounded_head_slab(const Q& q) noexcept {
+    return q.head_slab_.load(std::memory_order_acquire);
+  }
+
+  template <typename Q>
+  [[nodiscard]] static bool unbounded_try_advance_head(
+      Q& q, auto* slab, auto* next, std::uint64_t id) noexcept {
+    return q.try_advance_retired_head(slab, next, id);
+  }
+
+  template <typename Q>
+  [[nodiscard]] static bool unbounded_retirement_ready(const Q& q) noexcept {
+    return unbounded_head_slab(q)->retire_state.load(std::memory_order_acquire) ==
+           Q::kFlagReadyToRecycle;
+  }
+
+  template <typename Q>
+  [[nodiscard]] static ColdSpinLock& unbounded_grow_lock(Q& q) noexcept {
+    return q.grow_lock_;
+  }
+
+  template <typename Q>
+  [[nodiscard]] static ColdSpinLock& unbounded_pool_lock(Q& q) noexcept {
+    return q.pool_lock_;
+  }
+
+  template <typename Q>
+  [[nodiscard]] static std::uint8_t unbounded_blocking_mode(
+      const Q& q) noexcept {
+    return q.cons_park_.blocking_mode();
+  }
+
+  template <typename Policy, QueueElement T, bool kSP, bool kSC,
+            std::size_t kLgSlab, typename OnScan>
+  [[nodiscard]] static bool unbounded_publish_reserved(
+      BasicUnboundedQueue<Policy, T, kSP, kSC, kLgSlab>& q, T value,
+      OnScan on_scan) noexcept {
+    // The test is the only producer and reserves the ticket before the scan.
+    const std::uint64_t ticket = q.tail_.load(std::memory_order_relaxed);
+    if (ticket >= q.alloc_limit_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    q.tail_.store(ticket + 1U, std::memory_order_relaxed);
+    const std::uint64_t slab_id = ticket >> kLgSlab;
+    auto* slab = q.template find_existing_slab<true>(slab_id, on_scan);
+    if (slab == nullptr ||
+        slab->slab_id.load(std::memory_order_acquire) != slab_id) {
+      return false;
+    }
+    const std::size_t phys =
+        remap_slot_index(static_cast<std::size_t>(ticket) & q.kMask, kLgSlab);
+    slab->slots.storage(phys).construct(std::move(value));
+    slab->slots.turn(phys).store(ticket + 1U, std::memory_order_release);
+    return true;
+  }
+
   template <typename FastQueue>
   [[nodiscard]] static std::uint8_t lane_num_prod(const FastQueue& q) noexcept {
     return static_cast<std::uint8_t>(

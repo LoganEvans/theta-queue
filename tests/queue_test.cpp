@@ -20,10 +20,12 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <new>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -498,6 +500,172 @@ TYPED_TEST(UnboundedBasicTests, ShallowAndDeepBurstFifo) {
   EXPECT_EQ(next_out, next_in);
   EXPECT_TRUE(q.empty());
   EXPECT_EQ(q.size(), 0U);
+}
+
+template <typename Q>
+concept HasRawUnboundedBulkPush =
+    requires(Q& q, const std::uint64_t* first, std::size_t count) {
+      q.try_push_bulk(first, count);
+    };
+
+static_assert(!HasRawUnboundedBulkPush<USPSCQueue<std::uint64_t>>);
+static_assert(!HasRawUnboundedBulkPush<UMPSCQueue<std::uint64_t>>);
+static_assert(!HasRawUnboundedBulkPush<UMPMCQueue<std::uint64_t>>);
+static_assert(
+    !HasRawUnboundedBulkPush<UnboundedQueue<std::uint64_t, true, false>>);
+
+TEST(UnboundedQueueTest, BoundedBulkInputsCrossSlabs) {
+  auto verify = []<typename Q>() {
+    Q q;
+    const std::array<std::uint64_t, 3> first{0U, 1U, 2U};
+    ASSERT_EQ(q.try_push_bulk(std::span<const std::uint64_t>{first}), 3U);
+    ASSERT_EQ(q.try_push_bulk(std::views::iota(std::uint64_t{3},
+                                              std::uint64_t{13})),
+              10U);
+    for (std::uint64_t i = 0; i < 13U; ++i) {
+      ASSERT_EQ(q.try_pop(), std::optional<std::uint64_t>{i});
+    }
+    EXPECT_FALSE(q.try_pop().has_value());
+  };
+  verify.template operator()<USPSCQueue<std::uint64_t, 2>>();
+  verify.template operator()<UMPSCQueue<std::uint64_t, 2>>();
+  verify.template operator()<UnboundedQueue<std::uint64_t, true, false, 2>>();
+  verify.template operator()<UMPMCQueue<std::uint64_t, 2>>();
+}
+
+TEST(UnboundedQueueTest, StaleRetirementCannotAdvanceReusedSlab) {
+  using Peer = queue::detail::QueueTestPeer;
+  UMPMCQueue<std::uint64_t, 2> q;
+  for (std::uint64_t i = 0; i < 13U; ++i) {
+    q.push(i);
+  }
+  auto* const old_head = Peer::unbounded_head_slab(q);
+  auto* const old_next = old_head->next.load(std::memory_order_acquire);
+  const std::uint64_t old_id = old_head->slab_id.load(std::memory_order_acquire);
+  ASSERT_NE(old_next, nullptr);
+
+  for (std::uint64_t i = 0; i < 12U; ++i) {
+    ASSERT_EQ(q.try_pop(), std::optional<std::uint64_t>{i});
+  }
+  for (std::uint64_t i = 13U; i < 19U; ++i) {
+    q.push(i);
+  }
+  {
+    // Leave the recycled slab without a linked successor after its last push.
+    const queue::detail::ColdSpinGuard guard(Peer::unbounded_grow_lock(q));
+    q.push(19U);
+  }
+  for (std::uint64_t i = 12U; i < 20U; ++i) {
+    ASSERT_EQ(q.try_pop(), std::optional<std::uint64_t>{i});
+  }
+
+  ASSERT_EQ(Peer::unbounded_head_slab(q), old_head);
+  ASSERT_EQ(old_head->slab_id.load(std::memory_order_acquire), 4U);
+  ASSERT_TRUE(Peer::unbounded_retirement_ready(q));
+
+  // Resume a helper after its old link read. The ready flags now match
+  // again, so the generation claim must reject the saved successor.
+  EXPECT_FALSE(Peer::unbounded_try_advance_head(q, old_head, old_next, old_id));
+  ASSERT_EQ(Peer::unbounded_head_slab(q), old_head);
+  ASSERT_EQ(old_head->slab_id.load(std::memory_order_acquire), 4U);
+
+  q.push(20U);
+  EXPECT_EQ(q.try_pop(), std::optional<std::uint64_t>{20U});
+  EXPECT_NE(Peer::unbounded_head_slab(q), old_head);
+}
+
+TEST(UnboundedQueueTest, ReservedTicketLookupRetriesConsecutiveRetiredHeads) {
+  using Peer = queue::detail::QueueTestPeer;
+  constexpr std::uint64_t kSlabSize = 4U;
+  constexpr std::uint64_t kReservedTicket = 3U * kSlabSize;
+  UMPMCQueue<std::uint64_t, 2> q;
+  for (std::uint64_t i = 0; i < kReservedTicket; ++i) {
+    q.push(i);
+  }
+
+  std::uint64_t consumed = 0;
+  const bool published = Peer::unbounded_publish_reserved(
+      q, kReservedTicket, [&]() noexcept {
+        if (consumed < kReservedTicket) {
+          auto* const observed = Peer::unbounded_head_slab(q);
+          // Retire the observed head before lookup reads its generation.
+          for (std::uint64_t i = 0; i < kSlabSize; ++i) {
+            EXPECT_EQ(q.try_pop(), std::optional<std::uint64_t>{consumed});
+            ++consumed;
+          }
+          EXPECT_NE(Peer::unbounded_head_slab(q), observed);
+        }
+      });
+  ASSERT_TRUE(published);
+  EXPECT_EQ(consumed, kReservedTicket);
+  EXPECT_EQ(q.try_pop(), std::optional<std::uint64_t>{kReservedTicket});
+  EXPECT_FALSE(q.try_pop().has_value());
+}
+
+TEST(UnboundedQueueTest, ConsumersRetireSuccessorsWhilePoolIsLocked) {
+  using Peer = queue::detail::QueueTestPeer;
+  UMPMCQueue<std::uint64_t, 2> q;
+  for (std::uint64_t i = 0; i < 9U; ++i) {
+    q.push(i);
+  }
+
+  std::promise<void> done;
+  auto finished = done.get_future();
+  std::thread consumer;
+  {
+    const queue::detail::ColdSpinGuard guard(Peer::unbounded_pool_lock(q));
+    consumer = std::thread([&] {
+      for (std::uint64_t i = 0; i < 8U; ++i) {
+        EXPECT_EQ(q.try_pop(), std::optional<std::uint64_t>{i});
+      }
+      EXPECT_EQ(Peer::unbounded_head_slab(q)->slab_id.load(
+                    std::memory_order_acquire),
+                2U);
+      done.set_value();
+    });
+    EXPECT_EQ(finished.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+  }
+  consumer.join();
+  EXPECT_EQ(q.try_pop(), std::optional<std::uint64_t>{8U});
+}
+
+struct UnboundedMoveOnlyWord {
+  std::uint64_t value;
+
+  explicit UnboundedMoveOnlyWord(std::uint64_t v) noexcept : value(v) {}
+  UnboundedMoveOnlyWord() = delete;
+  UnboundedMoveOnlyWord(const UnboundedMoveOnlyWord&) = delete;
+  UnboundedMoveOnlyWord(UnboundedMoveOnlyWord&&) noexcept = default;
+  UnboundedMoveOnlyWord& operator=(const UnboundedMoveOnlyWord&) = delete;
+  UnboundedMoveOnlyWord& operator=(UnboundedMoveOnlyWord&&) = delete;
+};
+
+static_assert(QueueElement<UnboundedMoveOnlyWord>);
+static_assert(sizeof(UnboundedMoveOnlyWord) == 8U);
+
+TEST(UnboundedQueueTest, BlockingPopConstructsNonAssignableWord) {
+  using Peer = queue::detail::QueueTestPeer;
+  auto verify = []<typename Q>() {
+    Q q;
+    std::uint64_t value = 0;
+    std::thread consumer([&] { value = q.pop().value; });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (Peer::unbounded_blocking_mode(q) == 0U &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    EXPECT_NE(Peer::unbounded_blocking_mode(q), 0U);
+    q.emplace(std::uint64_t{42});
+    consumer.join();
+    EXPECT_EQ(value, 42U);
+  };
+  verify.template operator()<USPSCQueue<UnboundedMoveOnlyWord, 2>>();
+  verify.template operator()<UMPSCQueue<UnboundedMoveOnlyWord, 2>>();
+  verify.template operator()<
+      UnboundedQueue<UnboundedMoveOnlyWord, true, false, 2>>();
+  verify.template operator()<UMPMCQueue<UnboundedMoveOnlyWord, 2>>();
 }
 
 TEST(UnboundedQueueTest, USPSC_CrossThreadExactOrderAndBlocking) {
@@ -2509,14 +2677,15 @@ TEST(AuditReproducerTest,
 template <typename UQ>
 consteval bool check_unbounded_noexcept_contract() {
   using T = typename UQ::value_type;
-  return !noexcept(std::declval<UQ&>().emplace(std::declval<T&&>())) &&
+  using Range = std::ranges::iota_view<T, T>;
+  return !HasRawUnboundedBulkPush<UQ> &&
+         !noexcept(std::declval<UQ&>().emplace(std::declval<T&&>())) &&
          !noexcept(std::declval<UQ&>().push(std::declval<const T&>())) &&
          !noexcept(std::declval<UQ&>().push(std::declval<T&&>())) &&
          !noexcept(std::declval<UQ&>().try_push(std::declval<const T&>())) &&
          !noexcept(std::declval<UQ&>().try_push(std::declval<T&&>())) &&
          !noexcept(std::declval<UQ&>().try_push_bulk(std::span<const T>{})) &&
-         !noexcept(std::declval<UQ&>().try_push_bulk(
-             static_cast<const T*>(nullptr), std::size_t{0})) &&
+         !noexcept(std::declval<UQ&>().try_push_bulk(std::declval<Range&>())) &&
          noexcept(std::declval<UQ&>().try_pop()) &&
          noexcept(std::declval<UQ&>().pop()) &&
          noexcept(std::declval<const UQ&>().size()) &&

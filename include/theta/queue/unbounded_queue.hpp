@@ -15,6 +15,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <theta/arch.hpp>
 #include <theta/queue/detail/ring_common.hpp>
@@ -138,11 +139,22 @@ class BasicUnboundedQueue<Policy, T, true, true, kLgSlab> {
   std::size_t try_push_bulk(std::span<const T> items)
     requires std::copy_constructible<T>
   {
-    return try_push_bulk(items.data(), items.size());
+    return try_push_bulk<std::span<const T>&>(items);
   }
 
-  template <typename InputIt>
-  std::size_t try_push_bulk(InputIt first, std::size_t count) {
+  template <std::ranges::input_range R>
+    requires std::ranges::sized_range<R> &&
+             std::constructible_from<T, std::ranges::range_reference_t<R>>
+  std::size_t try_push_bulk(R&& items) {
+    const auto range_size = std::ranges::size(items);
+    if constexpr (sizeof(range_size) > sizeof(std::size_t)) {
+      if (range_size > SIZE_MAX) [[unlikely]] {
+        throw std::bad_alloc{};
+      }
+    }
+    const auto count = static_cast<std::size_t>(range_size);
+    using InputIt = std::ranges::iterator_t<R>;
+    InputIt first = std::ranges::begin(items);
     if (count == 0U) {
       return 0U;
     }
@@ -301,7 +313,9 @@ class BasicUnboundedQueue<Policy, T, true, true, kLgSlab> {
     std::optional<T> res;
     cons_park_.wait_until([this, &res]() noexcept {
       if (!res.has_value()) {
-        res = try_pop();
+        if (auto item = try_pop(); item.has_value()) {
+          res.emplace(std::move(*item));
+        }
       }
       return res.has_value();
     });
@@ -576,11 +590,26 @@ class BasicUnboundedQueue {
   std::size_t try_push_bulk(std::span<const T> items)
     requires std::copy_constructible<T>
   {
-    return try_push_bulk(items.data(), items.size());
+    return push_bulk_counted(items.data(), items.size());
   }
 
+  template <std::ranges::input_range R>
+    requires std::ranges::sized_range<R> &&
+             std::constructible_from<T, std::ranges::range_reference_t<R>>
+  std::size_t try_push_bulk(R&& items) {
+    const auto count = std::ranges::size(items);
+    if constexpr (sizeof(count) > sizeof(std::size_t)) {
+      if (count > SIZE_MAX) [[unlikely]] {
+        throw std::bad_alloc{};
+      }
+    }
+    return push_bulk_counted(std::ranges::begin(items),
+                             static_cast<std::size_t>(count));
+  }
+
+ private:
   template <typename InputIt>
-  std::size_t try_push_bulk(InputIt first, std::size_t count) {
+  std::size_t push_bulk_counted(InputIt first, std::size_t count) {
     if (count == 0U) {
       return 0U;
     }
@@ -631,7 +660,7 @@ class BasicUnboundedQueue {
         const std::uint64_t want_id = t >> kLgSlab;
         if (s->slab_id.load(std::memory_order_acquire) != want_id)
             [[unlikely]] {
-          s = find_existing_slab(want_id);
+          s = find_existing_slab<true>(want_id);
         }
         const std::size_t phys =
             remap_slot_index(static_cast<std::size_t>(t) & kMask, kLgSlab);
@@ -650,6 +679,7 @@ class BasicUnboundedQueue {
     }
   }
 
+ public:
   std::optional<T> try_pop() noexcept {
     if constexpr (kSingleConsumer) {
       return try_pop_sc();
@@ -704,7 +734,9 @@ class BasicUnboundedQueue {
     std::optional<T> res;
     cons_park_.wait_until([this, &res]() noexcept {
       if (!res.has_value()) {
-        res = try_pop();
+        if (auto item = try_pop(); item.has_value()) {
+          res.emplace(std::move(*item));
+        }
       }
       return res.has_value();
     });
@@ -754,7 +786,7 @@ class BasicUnboundedQueue {
     const std::uint64_t want_id = t >> kLgSlab;
     Slab* s = tail_slab_.load(std::memory_order_acquire);
     if (s->slab_id.load(std::memory_order_acquire) != want_id) [[unlikely]] {
-      s = find_existing_slab(want_id);
+      s = find_existing_slab<true>(want_id);
     }
     const std::size_t phys =
         remap_slot_index(static_cast<std::size_t>(t) & kMask, kLgSlab);
@@ -787,7 +819,7 @@ class BasicUnboundedQueue {
     head_.store(c + 1U, std::memory_order_release);
     std::optional<T> out{s->slots.storage(phys).move_and_destroy()};
     if (((c + 1U) & kMask) == 0U) [[unlikely]] {
-      retire_full_slab(s);
+      retire_full_slab(s, want_id);
     }
     return out;
   }
@@ -817,12 +849,12 @@ class BasicUnboundedQueue {
       const std::uint64_t ready_tag =
           s->slots.turn(phys).load(std::memory_order_acquire);
       if (ready_tag == c + 1U) [[likely]] {
-        if (head_.compare_exchange_weak(c, c + 1U, std::memory_order_relaxed,
-                                        std::memory_order_acquire)) [[likely]] {
+        if (head_.compare_exchange_weak(c, c + 1U, std::memory_order_relaxed))
+            [[likely]] {
           std::optional<T> out{s->slots.storage(phys).move_and_destroy()};
           if (s->consumed.fetch_add(1U, std::memory_order_acq_rel) + 1U ==
               kSlabCap) [[unlikely]] {
-            retire_full_slab(s);
+            retire_full_slab(s, want_id);
           }
           return out;
         }
@@ -860,7 +892,7 @@ class BasicUnboundedQueue {
       alloc_limit_.store((next_id + 1U) << kLgSlab, std::memory_order_release);
       if (s->retire_state.load(std::memory_order_seq_cst) ==
           kFlagReadyToRecycle) {
-        try_retire_chain(s);
+        try_retire_chain(s, cur_id);
       }
       s = cand;
       cur_id = next_id;
@@ -891,74 +923,107 @@ class BasicUnboundedQueue {
         alloc_limit_.store(need_limit, std::memory_order_release);
         if (s->retire_state.load(std::memory_order_seq_cst) ==
             kFlagReadyToRecycle) {
-          try_retire_chain(s);
+          try_retire_chain(s, cur_id);
         }
       }
     }
     grow_lock_.unlock();
   }
 
+  // Slab IDs come from 64-bit tickets shifted right by at least two bits.
+  static constexpr std::uint64_t kRetiringSlabBit = std::uint64_t{1} << 63U;
+  static constexpr std::uint64_t kRetiredSlabId = UINT64_MAX;
+
+  template <bool kReservedTicket = false, typename OnScan = std::nullptr_t>
   [[nodiscard]] THETA_ALIGNED_NOINLINE Slab* find_existing_slab(
-      std::uint64_t want_id) const noexcept {
+      std::uint64_t want_id, OnScan on_scan = nullptr) const noexcept {
     Slab* s = head_slab_.load(std::memory_order_acquire);
     for (;;) {
-      const std::uint64_t id = s->slab_id.load(std::memory_order_acquire);
-      if (id == want_id) {
-        return s;
+      if constexpr (!std::is_same_v<OnScan, std::nullptr_t>) {
+        on_scan();
       }
-      if (id > want_id) {
-        s = head_slab_.load(std::memory_order_acquire);
-        if (s->slab_id.load(std::memory_order_acquire) > want_id) {
+      const std::uint64_t state = s->slab_id.load(std::memory_order_seq_cst);
+      if (state != kRetiredSlabId) {
+        const std::uint64_t id = state & ~kRetiringSlabBit;
+        if (id == want_id) {
+          return s;
+        }
+        if (id < want_id) {
+          Slab* nxt = s->next.load(std::memory_order_seq_cst);
+          if (s->slab_id.load(std::memory_order_seq_cst) == state) {
+            if (nxt != nullptr) {
+              s = nxt;
+              continue;
+            }
+            if constexpr (!kReservedTicket) {
+              return nullptr;
+            }
+          }
+        }
+      }
+      // An unpublished reservation keeps its slab live. Consumers can
+      // abandon an old ticket once the consumer cursor passes its slab.
+      if constexpr (!kReservedTicket) {
+        if ((head_.load(std::memory_order_acquire) >> kLgSlab) > want_id) {
           return nullptr;
         }
-        continue;
       }
-      Slab* nxt = s->next.load(std::memory_order_seq_cst);
-      const std::uint64_t id_after = s->slab_id.load(std::memory_order_seq_cst);
-      if (id_after != id) {
-        s = head_slab_.load(std::memory_order_acquire);
-        if (s->slab_id.load(std::memory_order_acquire) > want_id) {
-          return nullptr;
-        }
-        continue;
-      }
-      if (nxt == nullptr) {
-        return nullptr;
-      }
-      s = nxt;
+      s = head_slab_.load(std::memory_order_acquire);
     }
   }
 
-  THETA_ALIGNED_NOINLINE void retire_full_slab(Slab* s) noexcept {
+  THETA_ALIGNED_NOINLINE void retire_full_slab(Slab* s,
+                                               std::uint64_t id) noexcept {
     const std::uint32_t prev =
         s->retire_state.fetch_or(kFlagAllConsumed, std::memory_order_seq_cst);
     if ((prev | kFlagAllConsumed) == kFlagReadyToRecycle) {
-      try_retire_chain(s);
+      try_retire_chain(s, id);
     }
   }
 
-  THETA_ALIGNED_NOINLINE void try_retire_chain(Slab* s) noexcept {
+  [[nodiscard]] bool try_advance_retired_head(Slab* s, Slab* nxt,
+                                             std::uint64_t id) noexcept {
+    if (nxt == nullptr ||
+        s->retire_state.load(std::memory_order_seq_cst) != kFlagReadyToRecycle) {
+      return false;
+    }
+    // The ready flags can recur after reuse. Claim the generation that
+    // supplied nxt and keep its link traversable until publishing the head.
+    const std::uint64_t retiring = id | kRetiringSlabBit;
+    if (!s->slab_id.compare_exchange_strong(id, retiring,
+                                           std::memory_order_seq_cst)) {
+      return false;
+    }
+    head_slab_.store(nxt, std::memory_order_release);
+    s->retire_state.store(kFlagReadyToRecycle | kFlagRetired,
+                          std::memory_order_seq_cst);
+    s->slab_id.store(kRetiredSlabId, std::memory_order_seq_cst);
+    return true;
+  }
+
+  THETA_ALIGNED_NOINLINE void try_retire_chain(Slab* s,
+                                               std::uint64_t id) noexcept {
+    Slab* retired = nullptr;
+    Slab* oldest = s;
     for (;;) {
       Slab* nxt = s->next.load(std::memory_order_seq_cst);
-      if (nxt == nullptr) {
-        return;
+      if (!try_advance_retired_head(s, nxt, id)) {
+        break;
       }
-      std::uint32_t expected = kFlagReadyToRecycle;
-      if (!s->retire_state.compare_exchange_strong(
-              expected, kFlagReadyToRecycle | kFlagRetired,
-              std::memory_order_acq_rel, std::memory_order_acquire)) {
-        return;
-      }
-      head_slab_.store(nxt, std::memory_order_release);
-      s->slab_id.store(~std::uint64_t{0}, std::memory_order_seq_cst);
-      push_pool(s);
 
+      s->pool_next = retired;
+      retired = s;
       const std::uint32_t np =
           nxt->retire_state.fetch_or(kFlagIsHead, std::memory_order_seq_cst);
       if ((np | kFlagIsHead) != kFlagReadyToRecycle) {
-        return;
+        break;
       }
       s = nxt;
+      ++id;
+    }
+    // Make every ready successor eligible before publishing the retired batch.
+    if (retired != nullptr) {
+      push_pool(retired, oldest);
     }
   }
 
@@ -983,6 +1048,25 @@ class BasicUnboundedQueue {
   [[nodiscard]] Slab* try_pop_pool_slab(std::uint64_t new_id,
                                         std::size_t min_pool_count) noexcept {
     const ColdSpinGuard g(pool_lock_);
+    Slab* pending = pending_pool_.exchange(nullptr, std::memory_order_acquire);
+    if (pending != nullptr) {
+      Slab* const last = pending;
+      Slab* first = nullptr;
+      // Detach the whole stack and reverse it to preserve FIFO reuse.
+      do {
+        Slab* next = pending->pool_next;
+        pending->pool_next = first;
+        first = pending;
+        pending = next;
+        ++pool_count_;
+      } while (pending != nullptr);
+      if (pool_tail_ != nullptr) {
+        pool_tail_->pool_next = first;
+      } else {
+        pool_head_ = first;
+      }
+      pool_tail_ = last;
+    }
     if (pool_count_ > min_pool_count && pool_head_ != nullptr) {
       Slab* s = pool_head_;
       pool_head_ = s->pool_next;
@@ -1023,16 +1107,14 @@ class BasicUnboundedQueue {
     return try_pop_pool_slab(new_id, 0U);
   }
 
-  void push_pool(Slab* s) noexcept {
-    const ColdSpinGuard g(pool_lock_);
-    s->pool_next = nullptr;
-    if (pool_tail_ != nullptr) {
-      pool_tail_->pool_next = s;
-    } else {
-      pool_head_ = s;
-    }
-    pool_tail_ = s;
-    ++pool_count_;
+  void push_pool(Slab* first, Slab* last) noexcept {
+    Slab* pending = pending_pool_.load(std::memory_order_relaxed);
+    // Only the producer-side exchange removes entries. Publishers link to the
+    // current stack address without reading any links in the published stack.
+    do {
+      last->pool_next = pending;
+    } while (!pending_pool_.compare_exchange_weak(
+        pending, first, std::memory_order_release, std::memory_order_relaxed));
   }
 
   ContentionPrefetchGate<Backend> pf_gate_;
@@ -1048,6 +1130,7 @@ class BasicUnboundedQueue {
   std::atomic<std::uint64_t> alloc_limit_{kSlabCap};
 
   alignas(kHardwareDestructiveInterferenceSize) ColdSpinLock grow_lock_;
+  std::atomic<Slab*> pending_pool_{nullptr};
   ColdSpinLock pool_lock_;
   Slab* pool_head_ THETA_QUEUE_GUARDED_BY(pool_lock_){nullptr};
   Slab* pool_tail_ THETA_QUEUE_GUARDED_BY(pool_lock_){nullptr};
